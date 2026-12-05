@@ -1458,7 +1458,7 @@ kbd {
 
 .foot-mark {
   margin: 0;
-  padding: 20px 0 24px;
+  padding: 40px 0;
   color: #ededed;
   font-family: var(--font-serif);
   font-size: clamp(80px, 15vw, 190px);
