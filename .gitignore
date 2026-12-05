@@ -1,0 +1,17 @@
+# 本地配置与密钥
+.env
+.env.local
+
+# 运行时缓存
+cache.db
+*.log
+models/
+__pycache__/
+*.py[cod]
+static/downloads/
+static/shots/
+
+# 虚拟环境与系统文件
+.venv/
+venv/
+.DS_Store
