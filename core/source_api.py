@@ -1,4 +1,4 @@
-"""BibiGPT 公开接口客户端（逆向自 bibigpt.cn 的 tRPC 接口）。
+"""参考站公开接口客户端（tRPC 接口）。
 
 请求格式说明：
   GET  /api/trpc/<procedure>?batch=1&input={"0":{"json":<input>}}
@@ -21,7 +21,7 @@ _UA = (
 _TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 
 
-class BibiAPIError(RuntimeError):
+class SourceAPIError(RuntimeError):
     pass
 
 
@@ -42,7 +42,7 @@ async def call_query(procedure: str, input_obj: dict[str, Any]) -> Any:
     try:
         body = resp.json()
     except Exception as exc:  # noqa: BLE001
-        raise BibiAPIError(f"接口返回非 JSON: {resp.status_code}") from exc
+        raise SourceAPIError(f"接口返回非 JSON: {resp.status_code}") from exc
 
     if isinstance(body, list) and body:
         item = body[0]
@@ -50,7 +50,7 @@ async def call_query(procedure: str, input_obj: dict[str, Any]) -> Any:
         item = body
     if isinstance(item, dict) and item.get("error"):
         err = item["error"].get("json", {})
-        raise BibiAPIError(err.get("message", "未知错误"))
+        raise SourceAPIError(err.get("message", "未知错误"))
     return item.get("result", {}).get("data", {}).get("json")
 
 
@@ -70,7 +70,7 @@ async def content_info_by_id(content_id: str) -> dict[str, Any]:
 
 
 async def cached_summary(url: str, output_language: str = "zh-CN") -> dict[str, Any]:
-    """读取 BibiGPT 已有的缓存总结（未收录时 summary 为空）。"""
+    """读取站内已有的缓存总结（未收录时 summary 为空）。"""
     return await call_query(
         "video.cachedSummary",
         {"videoUrl": url, "summarySetting": {"outputLanguage": output_language}},
@@ -78,7 +78,7 @@ async def cached_summary(url: str, output_language: str = "zh-CN") -> dict[str, 
 
 
 async def cached_subtitles(url: str) -> list[dict[str, Any]]:
-    """读取 BibiGPT 已收录视频的完整字幕（公开接口，无需登录）。"""
+    """读取站内已收录视频的完整字幕（公开接口，无需登录）。"""
     data = await call_query("content.cachedSubtitles", {"url": url})
     rows = (data or {}).get("subtitles") or []
     out = []

@@ -41,7 +41,7 @@ class Settings:
     bilibili_cookie: str
     douyin_cookie: str
     free_fallback: bool
-    reuse_bibigpt: bool
+    reuse_remote_cache: bool
     db_path: str
     host: str
     port: int
@@ -70,7 +70,7 @@ def load_settings() -> Settings:
         bilibili_cookie=_env("BILIBILI_COOKIE"),
         douyin_cookie=_env("DOUYIN_COOKIE"),
         free_fallback=free_fallback,
-        reuse_bibigpt=_env("REUSE_BIBIGPT", default="1") not in ("0", "false", "False"),
+        reuse_remote_cache=_env("REUSE_REMOTE_CACHE", default="1") not in ("0", "false", "False"),
         db_path=_env("DB_PATH", default=os.path.join(os.path.dirname(os.path.dirname(__file__)), "cache.db")),
         # 用 APP_HOST 而不是 HOST，避免被系统环境变量 HOST 意外覆盖
         host=_env("APP_HOST", default="0.0.0.0"),

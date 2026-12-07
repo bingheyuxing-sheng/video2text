@@ -1,9 +1,10 @@
-"""BibiGPT 核心功能复刻 —— FastAPI 服务。"""
+"""视频链接转文字 —— FastAPI 服务。"""
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import time
 import unicodedata
@@ -15,18 +16,19 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from core import (
-    bibi_api,
     collections as collections_service,
     downloader,
     extractor,
     features,
     shots,
+    source_api,
     store,
     summarizer,
 )
 from core.config import settings
 
-app = FastAPI(title="BibiGPT Clone", docs_url=None, redoc_url=None)
+app = FastAPI(title="Video2Text", docs_url=None, redoc_url=None)
+logger = logging.getLogger("uvicorn.error")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 _locks: dict[str, asyncio.Lock] = {}
@@ -184,12 +186,12 @@ def public_content(content: dict[str, Any]) -> dict[str, Any]:
 
 
 async def canonical_url(url: str) -> str:
-    """把 BibiGPT 内容页链接还原成真实视频地址，统一缓存键。"""
+    """把内容页链接还原成真实视频地址，统一缓存键。"""
     m = re.search(r"bibigpt\.cn/content/([0-9a-f-]{36})", url)
     if not m:
         return url
     try:
-        info = await bibi_api.content_info_by_id(m.group(1))
+        info = await source_api.content_info_by_id(m.group(1))
         return info.get("url") or url
     except Exception:  # noqa: BLE001
         return url
@@ -307,6 +309,7 @@ async def analyze(
     opts = clean_summary_options(options)
     variant = summary_variant(opts)
     url = await canonical_url(url)
+    logger.info("analyze start url=%s variant=%s refresh=%s custom_ai=%s", url, variant, refresh, bool(ai))
     lock = _locks.setdefault(url, asyncio.Lock())
     async with lock:
         try:
@@ -320,13 +323,13 @@ async def analyze(
                 yield sse("done", {"cached": True, "elapsed": round(time.time() - t0, 1)})
                 return
 
-            # 1) BibiGPT 公开缓存总结只适用于默认设置（无需 Key，秒出）
+            # 1) 参考站公开缓存总结只适用于默认设置（无需 Key，秒出）
             public_summary = ""
             default_variant = summary_variant(DEFAULT_SUMMARY_OPTIONS)
-            if variant == default_variant and settings.reuse_bibigpt:
+            if variant == default_variant and settings.reuse_remote_cache:
                 yield sse("stage", {"stage": "resolve", "message": "正在解析视频信息…"})
                 try:
-                    public = await bibi_api.cached_summary(url, "zh-CN")
+                    public = await source_api.cached_summary(url, "zh-CN")
                     public_summary = (public or {}).get("summary") or ""
                 except Exception:  # noqa: BLE001
                     public_summary = ""
@@ -337,6 +340,7 @@ async def analyze(
                 try:
                     content = await extractor.extract(url, cookie)
                 except Exception as exc:  # noqa: BLE001
+                    logger.exception("analyze extract failed url=%s", url)
                     yield sse("error", {"message": f"解析失败：{exc}"})
                     return
 
@@ -354,7 +358,7 @@ async def analyze(
                 )
                 yield sse("summary", {"text": public_summary})
                 yield sse("chapters", {"chapters": chapters, "generated": False})
-                yield sse("done", {"cached": True, "source": "bibigpt", "elapsed": round(time.time() - t0, 1)})
+                yield sse("done", {"cached": True, "source": "remote-cache", "elapsed": round(time.time() - t0, 1)})
                 return
 
             if not content.get("subtitles"):
@@ -362,7 +366,7 @@ async def analyze(
                     "error",
                     {
                         "message": "该视频没有可用字幕。可配置 OPENAI_API_KEY 后自动语音转写，"
-                        "或先在 BibiGPT 登录状态下生成过该视频的总结。"
+                        "或先在参考站生成过该视频的总结。"
                     },
                 )
                 return
@@ -380,6 +384,7 @@ async def analyze(
                     parts.append(piece)
                     yield sse("delta", {"text": piece})
             except Exception as exc:  # noqa: BLE001
+                logger.exception("analyze summary failed url=%s variant=%s", url, variant)
                 if ai:
                     hint = ""
                 elif settings.free_fallback:
@@ -404,6 +409,7 @@ async def analyze(
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
+            logger.exception("analyze unexpected error url=%s", url)
             yield sse("error", {"message": f"服务异常：{exc}"})
 
 
@@ -775,7 +781,7 @@ async def article_stream(
     ai: dict[str, Any] | None = None,
     cookie: str = "",
 ) -> AsyncIterator[str]:
-    """把视频字幕改写成文章（对应 BibiGPT 的 AI Express）。"""
+    """把视频字幕改写成文章。"""
     t0 = time.time()
     url = await canonical_url(url)
     lock = _locks.setdefault(url + "|article", asyncio.Lock())
@@ -850,7 +856,7 @@ async def _collection_item_meta(url: str) -> dict[str, Any]:
             "duration": int(content.get("duration") or 0),
         }
     try:
-        info = await bibi_api.content_info(url)
+        info = await source_api.content_info(url)
         if info and info.get("title"):
             return {
                 "title": info.get("title") or "",
@@ -904,7 +910,7 @@ async def collection_summarize_stream(
                 )
                 summary = ""
                 try:
-                    public = await bibi_api.cached_summary(item["url"], "zh-CN")
+                    public = await source_api.cached_summary(item["url"], "zh-CN")
                     summary = (public or {}).get("summary") or ""
                 except Exception:  # noqa: BLE001
                     summary = ""

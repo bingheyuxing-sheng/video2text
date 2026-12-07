@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 import httpx
 
-from . import bibi_api
+from . import source_api
 from .config import settings
 
 _UA = (
@@ -77,17 +77,17 @@ def _ytdlp_opts(tmp: str, cookie: str = "") -> dict[str, Any]:
 
 
 async def extract(url: str, cookie: str = "") -> dict[str, Any]:
-    url = await bibi_api.expand_url(url)
-    platform = bibi_api.platform_of(url)
+    url = await source_api.expand_url(url)
+    platform = source_api.platform_of(url)
     cookie = (cookie or settings.douyin_cookie or "").strip()
 
-    # 支持 BibiGPT 内容页链接：bibigpt.cn/content/<uuid>
+    # 支持内容页链接：/content/<uuid>
     m = re.search(r"bibigpt\.cn/content/([0-9a-f-]{36})", url)
     if m:
-        info = await bibi_api.content_info_by_id(m.group(1))
+        info = await source_api.content_info_by_id(m.group(1))
         if info.get("url"):
             url = info["url"]
-            platform = bibi_api.platform_of(url)
+            platform = source_api.platform_of(url)
 
     if platform != "bilibili":
         raise ExtractError("目前仅支持哔哩哔哩视频链接，请粘贴 bilibili.com 或 b23.tv 的链接")
@@ -95,11 +95,11 @@ async def extract(url: str, cookie: str = "") -> dict[str, Any]:
     if platform == "bilibili":
         content: dict[str, Any] = {}
         try:
-            content = await _from_bibi(url)
+            content = await _from_remote_cache(url)
         except Exception:  # noqa: BLE001
             content = _empty_content(url, "bilibili")
 
-        # BibiGPT 未收录的新视频需要登录，回退到哔哩哔哩官方接口
+        # 参考站未收录的新视频需要登录，回退到哔哩哔哩官方接口
         if not content.get("title") or not content.get("subtitles"):
             try:
                 native = await asyncio.to_thread(_bili_native, url)
@@ -149,10 +149,10 @@ async def extract(url: str, cookie: str = "") -> dict[str, Any]:
     return content
 
 
-async def _from_bibi(url: str) -> dict[str, Any]:
-    info = await bibi_api.content_info(url)
+async def _from_remote_cache(url: str) -> dict[str, Any]:
+    info = await source_api.content_info(url)
     if not info:
-        raise ExtractError("BibiGPT 接口未返回视频信息")
+        raise ExtractError("参考站接口未返回视频信息")
 
     chapters = []
     for ch in info.get("chapters") or []:
@@ -169,12 +169,12 @@ async def _from_bibi(url: str) -> dict[str, Any]:
     subtitle_url = info.get("subtitleUrl") or ""
     if subtitle_url:
         try:
-            subtitles = await bibi_api.fetch_subtitle_json(subtitle_url)
+            subtitles = await source_api.fetch_subtitle_json(subtitle_url)
         except Exception:  # noqa: BLE001
             subtitles = []
     if not subtitles:
         try:
-            subtitles = await bibi_api.cached_subtitles(info.get("url") or url)
+            subtitles = await source_api.cached_subtitles(info.get("url") or url)
         except Exception:  # noqa: BLE001
             subtitles = []
 
@@ -236,7 +236,7 @@ def _bili_native(url: str) -> dict[str, Any]:
     from urllib.parse import parse_qs, urlparse
 
     qs = parse_qs(urlparse(url).query)
-    bvid = bibi_api.bvid_of(url)
+    bvid = source_api.bvid_of(url)
     aid = (qs.get("aid") or [None])[0]
     params: dict[str, Any] = {"bvid": bvid} if bvid else {"aid": aid or ""}
 
@@ -353,7 +353,7 @@ def _from_ytdlp(url: str, cookie: str = "") -> dict[str, Any]:
 
     return {
         "url": info.get("webpage_url") or url,
-        "platform": bibi_api.platform_of(url),
+        "platform": source_api.platform_of(url),
         "videoId": info.get("id") or "",
         "title": info.get("title") or "",
         "cover": info.get("thumbnail") or "",
@@ -730,7 +730,7 @@ def _local_transcribe(
 
 def _fetch_audio(url: str, tmp: str, cookie: str = "") -> str:
     """下载视频音频轨，返回本地文件路径。"""
-    platform = bibi_api.platform_of(url)
+    platform = source_api.platform_of(url)
     if platform == "bilibili":
         try:
             return _fetch_bili_audio(url, tmp)
@@ -757,7 +757,7 @@ def _fetch_bili_audio(url: str, tmp: str) -> str:
     from urllib.parse import parse_qs, urlparse
 
     qs = parse_qs(urlparse(url).query)
-    bvid = bibi_api.bvid_of(url)
+    bvid = source_api.bvid_of(url)
     with httpx.Client(headers=_bili_headers(), timeout=30, follow_redirects=True) as client:
         view = client.get(
             "https://api.bilibili.com/x/web-interface/view", params={"bvid": bvid}

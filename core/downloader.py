@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 import httpx
 
-from . import bibi_api
+from . import source_api
 
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -24,7 +24,7 @@ class DownloadError(RuntimeError):
 
 
 def _streams(url: str) -> dict[str, Any]:
-    bvid = bibi_api.bvid_of(url)
+    bvid = source_api.bvid_of(url)
     if not bvid:
         raise DownloadError("目前仅支持哔哩哔哩视频下载")
     headers = {"referer": "https://www.bilibili.com", "user-agent": _UA}

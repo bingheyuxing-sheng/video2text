@@ -79,7 +79,7 @@ def _payload(
         "temperature": temperature,
     }
     if cfg.free_fallback:
-        payload["referrer"] = "bibigpt-clone"
+        payload["referrer"] = "video2text"
     return payload
 
 

@@ -1,4 +1,4 @@
-"""总结与章节生成：复刻 BibiGPT 的输出结构（摘要 / 亮点 / 思考 / 术语 / 章节）。"""
+"""总结与章节生成：摘要 / 亮点 / 思考 / 术语 / 章节的结构化输出。"""
 from __future__ import annotations
 
 import json

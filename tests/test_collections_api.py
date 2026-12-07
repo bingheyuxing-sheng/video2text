@@ -47,13 +47,13 @@ class CollectionApiTest(unittest.TestCase):
         self.canonical_patcher.start()
         self.addCleanup(self.canonical_patcher.stop)
 
-        self.bibi_patcher = mock.patch.object(
-            app_module.bibi_api,
+        self.source_patcher = mock.patch.object(
+            app_module.source_api,
             "cached_summary",
             new=AsyncMock(return_value={"summary": "公开总结"}),
         )
-        self.bibi_patcher.start()
-        self.addCleanup(self.bibi_patcher.stop)
+        self.source_patcher.start()
+        self.addCleanup(self.source_patcher.stop)
 
         self.client = TestClient(app_module.app)
 

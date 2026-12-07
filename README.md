@@ -1,4 +1,4 @@
-# 视频链接转文字（复刻 BibiGPT 核心链路）
+# 视频链接转文字
 
 核心能力：**粘贴视频链接 → 逐句文字稿（带时间戳）→ 复制 / 导出 TXT / 导出 SRT**，并在此基础上提供 AI 总结、章节总结、思维导图、双语字幕、视频对话和文章改写。
 
@@ -25,7 +25,7 @@
 ## 快速开始
 
 ```bash
-cd bibigpt-clone
+cd video2text
 pip install -r requirements.txt
 cp .env.example .env   # 可选：模型 Key、B站 Cookie
 python3 app.py
@@ -35,7 +35,7 @@ python3 app.py
 
 右上角齿轮可配置任意 OpenAI 兼容模型（接口地址 / API Key / 模型名）。配置只保存在浏览器 `localStorage`，生成内容时随请求临时传给本地服务使用，不写入服务器、不落盘；也可以继续用 `.env` 配置全局默认模型。
 
-总结模板设置保存在浏览器 `bibigpt.summary.options`，文字稿与各功能结果缓存在本地 sqlite。
+总结模板设置保存在浏览器 `video2text.summary.options`，文字稿与各功能结果缓存在本地 sqlite。
 
 ## 本地接口
 
@@ -77,7 +77,7 @@ python3 -m unittest discover -s tests -v
 
 ## 参考站点逆向
 
-### bibigpt.cn（tRPC 接口图谱）
+### 参考站（tRPC 接口图谱）
 
 Next.js + tRPC + superjson，请求格式：
 
@@ -110,11 +110,11 @@ POST /api/trpc/<procedure>?batch=1   body: {"0":{"json":<入参>}}
 - `share.*`（合集/知识库）：`addItemsToCollection`、`getCollectionDetails`、`getCollectionSummaryStatus`、`regenerateAggregatedSummary`、`generateCollectionQuestions`、`getCollectionChatHistory`、`updateCollectionDetails`、`removeCollectionItem` 等，均需要登录。本项目在本地 sqlite 中实现合集、批量总结、聚合总结和合集问答。
 - `video.fileUrl`：`{url}`，返回 `videoFileUrl`。注意旧视频的地址可能已过期，本项目截图/下载改用 B 站官方 `playurl` 接口实时取流。
 - `subtitle.editSubtitle`：`{contentId,subtitleIndex,newText,languageCode,keepWords}`；`subtitle.saveSubtitles`：`{contentId,languageCode,subtitles}`。本项目为本地实现，修改保存在浏览器 `localStorage`。
-- 下载：BibiGPT 桌面端通过 yt-dlp 下载，网页端受浏览器网络/性能限制；本项目在服务端用 B 站 DASH 流 + ffmpeg 合并，输出 720p 以内 MP4。
+- 下载：参考站桌面端通过 yt-dlp 下载，网页端受浏览器网络/性能限制；本项目在服务端用 B 站 DASH 流 + ffmpeg 合并，输出 720p 以内 MP4。
 
 **非 tRPC 接口**：`/api/chat/elements`、`/api/chat/contentActions`、`/api/chat/collection`、`/api/chat/editor`、`/api/v1/summarize*` 等同样需要登录。
 
-逆向结论：公开接口只能复用**已收录视频**的字幕/总结/章节；新视频的总结、翻译、对话、改写等 AI 能力需要登录与额度。因此本项目只复用公开数据，AI 能力全部本地实现，不依赖 bibigpt.cn 登录态。
+逆向结论：公开接口只能复用**已收录视频**的字幕/总结/章节；新视频的总结、翻译、对话、改写等 AI 能力需要登录与额度。因此本项目只复用公开数据，AI 能力全部本地实现，不依赖参考站登录态。
 
 ### nowtext.ai/link-to-text（视频链接转文字）
 
@@ -136,8 +136,8 @@ Nuxt 前端，接口在 `https://api.nowtext.ai`，请求/响应都用 AES-GCM �
 
 ```
 app.py               FastAPI：文字稿 / 总结 / 章节 / 翻译 / 对话 / 文章 SSE
-core/extractor.py    链接解析：BibiGPT 已收录字幕 → B站官方接口 → yt-dlp → 本地 ASR
-core/bibi_api.py     BibiGPT tRPC 客户端（superjson、公开字幕/总结/章节）
+core/extractor.py    链接解析：参考站已收录字幕 → B站官方接口 → yt-dlp → 本地 ASR
+core/source_api.py   参考站 tRPC 客户端（superjson、公开字幕/总结/章节）
 core/summarizer.py   总结模板、提示词与章节 JSON 解析
 core/features.py     章节总结、字幕翻译、润色、高光、视频对话、文章改写
 core/collections.py  合集聚合总结与合集问答
@@ -151,7 +151,7 @@ static/              原生前端：播放器、文字稿、总结、章节、�
 ## 文字稿流程
 
 1. `POST /api/transcript` → 解析元信息（封面/作者/时长）。
-2. 优先取平台字幕：BibiGPT 已收录视频的 `subtitleUrl` 或 `content.cachedSubtitles`，或配置 `BILIBILI_COOKIE` 后的 B 站官方字幕。
+2. 优先取平台字幕：参考站已收录视频的 `subtitleUrl` 或 `content.cachedSubtitles`，或配置 `BILIBILI_COOKIE` 后的 B 站官方字幕。
 3. 没有字幕 → yt-dlp 下载音频 → ffmpeg 转 16k wav → faster-whisper 转写（简体 + 自动补句号）。
 4. 结果按句返回（`start/end/text`），前端按行渲染，点击句子跳转播放，可复制、导出 TXT/SRT。
 5. 内容写入 sqlite，第二次访问秒开。
@@ -160,9 +160,9 @@ static/              原生前端：播放器、文字稿、总结、章节、�
 
 - 免费 LLM 通道（Pollinations）单次请求约 1.6 万字符，且同一 IP 一次只处理一个请求；本项目会按预算截取/分批（总结约 1.1 万字符，翻译每批 100 条且按字符预算切分），长视频建议配置 `OPENAI_API_KEY` 获得更完整、更稳定的结果。
 - 免费通道较慢时翻译会分批回填并落盘；中断后再次点击「继续翻译」会从上次完成的位置续翻，不会重复消耗已完成的批次。
-- B 站新视频的官方字幕需要登录 Cookie；不配置时依赖本地 ASR 或 BibiGPT 已有缓存。
+- B 站新视频的官方字幕需要登录 Cookie；不配置时依赖本地 ASR 或参考站已有缓存。
 - 章节截图依赖 `ffmpeg` 和 B 站公开视频流；充电视频、地区限制视频或已删除视频可能取流失败，失败时该章节不显示缩略图。
 - 下载默认选择 720p 以内的最高画质，文件缓存在 `static/downloads/<bvid>/`；长视频会占用较多磁盘，可在不需要时手动清理。
-- 手动字幕编辑仅保存在当前浏览器，不会写回 BibiGPT 或 B 站；清理浏览器数据会丢失修改。
-- 合集批量总结会优先复用 BibiGPT 已收录视频的公开总结；没有缓存时才本地转写并调用模型，因此新视频较多时耗时较长。合集数据保存在本地 sqlite，不上传。
+- 手动字幕编辑仅保存在当前浏览器，不会写回参考站或 B 站；清理浏览器数据会丢失修改。
+- 合集批量总结会优先复用参考站已收录视频的公开总结；没有缓存时才本地转写并调用模型，因此新视频较多时耗时较长。合集数据保存在本地 sqlite，不上传。
 - 本地 ASR 首次需下载 `small` 模型（约 460MB，来自 hf-mirror）。实测 16 核 CPU：单路约 1.5 倍实时，5 路并行约 4.4 倍实时（11.5 分钟视频 455s → 157s）。并行路数可用 `ASR_WORKERS` 固定，默认按核数与时长自动选择；过短的音频仍走单路，避免切分损害效果。

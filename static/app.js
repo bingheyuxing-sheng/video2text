@@ -27,7 +27,7 @@ const state = {
   collections: [],
   currentCollectionId: (() => {
     try {
-      return localStorage.getItem("bibigpt.collection.current") || "";
+      return localStorage.getItem("video2text.collection.current") || "";
     } catch {
       return "";
     }
@@ -58,7 +58,42 @@ const $ = (id) => document.getElementById(id);
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 /* ---------- 模型设置：仅存本机浏览器，不上传服务器 ---------- */
-const AI_STORAGE_KEY = "bibigpt.ai.config";
+const AI_STORAGE_KEY = "video2text.ai.config";
+
+/* 兼容旧版本存储键：首次加载时把旧配置迁移到新键，避免刷新后丢失 */
+function migrateLegacyLocalStorage() {
+  try {
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key) keys.push(key);
+    }
+    const suffixes = [".ai.config", ".summary.options", ".collection.current"];
+    for (const key of keys) {
+      if (key.startsWith("video2text.")) continue;
+      let target = "";
+      for (const suffix of suffixes) {
+        if (key.endsWith(suffix)) {
+          target = `video2text${suffix}`;
+          break;
+        }
+      }
+      if (!target) {
+        const marker = ".subtitles.edits.";
+        const index = key.indexOf(marker);
+        if (index >= 0) target = `video2text.${key.slice(index + 1)}`;
+      }
+      if (!target) continue;
+      const value = localStorage.getItem(key);
+      if (value !== null && localStorage.getItem(target) === null) {
+        localStorage.setItem(target, value);
+      }
+      localStorage.removeItem(key);
+    }
+  } catch {}
+}
+migrateLegacyLocalStorage();
+
 let serverModelInfo = null;
 
 function getAiConfig() {
@@ -120,7 +155,7 @@ function closeSettings() {
 }
 
 /* ---------- 总结模板设置：存在浏览器 ---------- */
-const SUMMARY_STORAGE_KEY = "bibigpt.summary.options";
+const SUMMARY_STORAGE_KEY = "video2text.summary.options";
 const DEFAULT_SUMMARY_OPTIONS = {
   template: "default",
   language: "auto",
@@ -480,7 +515,7 @@ function renderPolishedTranscript() {
 }
 
 function subtitleEditKey() {
-  return state.url ? `bibigpt.subtitles.edits.${state.url}` : "";
+  return state.url ? `video2text.subtitles.edits.${state.url}` : "";
 }
 
 function saveSubtitleEdits() {
@@ -1862,7 +1897,7 @@ async function selectCollection(id) {
   state.currentCollectionId = id;
   state.collectionChat = [];
   try {
-    localStorage.setItem("bibigpt.collection.current", id);
+    localStorage.setItem("video2text.collection.current", id);
   } catch {}
   renderCollectionSidebar();
   await loadCollectionDetail(id);
@@ -1878,7 +1913,7 @@ async function loadCollectionDetail(id) {
     renderCollectionChat();
     if (state.currentCollectionId !== id) return;
     try {
-      localStorage.setItem("bibigpt.collection.current", id);
+      localStorage.setItem("video2text.collection.current", id);
     } catch {}
   } catch (err) {
     showError(`加载合集失败：${err.message}`);
@@ -1971,7 +2006,7 @@ async function deleteCurrentCollection() {
     state.currentCollectionId = "";
     state.currentCollection = null;
     try {
-      localStorage.removeItem("bibigpt.collection.current");
+      localStorage.removeItem("video2text.collection.current");
     } catch {}
     await loadCollections();
   } catch (err) {

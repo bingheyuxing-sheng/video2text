@@ -1,4 +1,4 @@
-"""BibiGPT 其余核心能力的本地实现：章节总结、字幕翻译、视频对话、文章改写。"""
+"""其余核心能力的本地实现：章节总结、字幕翻译、视频对话、文章改写。"""
 from __future__ import annotations
 
 import asyncio

@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 import httpx
 
-from . import bibi_api
+from . import source_api
 
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -23,7 +23,7 @@ class ShotError(RuntimeError):
 
 
 def _stream_url(url: str) -> tuple[str, str]:
-    bvid = bibi_api.bvid_of(url)
+    bvid = source_api.bvid_of(url)
     if not bvid:
         raise ShotError("目前仅支持哔哩哔哩视频截图")
     headers = {"referer": "https://www.bilibili.com", "user-agent": _UA}
