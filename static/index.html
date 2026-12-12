@@ -2,16 +2,22 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#f2f0ea" />
+    <meta name="description" content="粘贴视频链接，得到逐句文字稿、全文总结、章节、翻译与高光笔记。字幕优先，无字幕时本地转写。" />
     <title>视频转文字</title>
-    <link rel="stylesheet" href="/static/app.css?v=23" />
+    <!-- 内联图标：省一次请求，同时消除 /favicon.ico 的 404 -->
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2317181a'/%3E%3Cg stroke='%23fffefb' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='M8 11h16M8 17h12M8 23h8'/%3E%3C/g%3E%3Ccircle cx='24' cy='23' r='2.6' fill='%23c2410c'/%3E%3C/svg%3E" />
+    <!-- 关键样式阻塞渲染，先预取再应用；版本号变更用于破除浏览器缓存 -->
+    <link rel="preload" as="style" href="/static/app.css?v=33" />
+    <link rel="stylesheet" href="/static/app.css?v=33" />
   </head>
   <body>
     <div id="app" class="app"></div>
     <div id="pop" class="pop" hidden></div>
     <div id="modal" class="modal" hidden></div>
     <div id="toast" class="toast" hidden></div>
-    <script src="/static/app.js?v=23"></script>
+    <script src="/static/app.js?v=34"></script>
   </body>
 </html>

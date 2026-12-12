@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::domain::video::{public_content, transcript_payload};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::services::{extractor, Progress};
 use crate::sse;
 use crate::state::AppState;
@@ -171,4 +171,122 @@ pub async fn transcript(
         .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))),
     )
         .into_response())
+}
+
+fn safe_id(raw: &str) -> Option<String> {
+    let id: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if id.is_empty() || id != raw {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+async fn remove_saved_media(url: &str) {
+    let mut targets = Vec::new();
+    match urlnorm::platform_of(url) {
+        "bilibili" => {
+            let Some(bvid) = urlnorm::bvid_of(url).and_then(|id| safe_id(&id)) else {
+                return;
+            };
+            let page = urlnorm::page_of(url);
+            targets.push(format!("static/downloads/{bvid}/p{page:02}"));
+            // 打包和多集共用的产物里包含这一集，一并删掉，下次下载会重新生成。
+            targets.push(format!("static/downloads/{bvid}/pack.zip"));
+            targets.push(format!("static/shots/{bvid}"));
+            if page <= 1 {
+                for name in ["video.mp4", "audio.m4a"] {
+                    targets.push(format!("static/downloads/{bvid}/{name}"));
+                }
+            }
+        }
+        "douyin" => {
+            let Some(id) = urlnorm::aweme_id_of(url).and_then(|id| safe_id(&id)) else {
+                return;
+            };
+            targets.push(format!("static/downloads/{id}"));
+            targets.push(format!("static/shots/{id}"));
+        }
+        // 其它平台没有本机缓存目录，不能凭 URL 里的 BV/作品号误删别人的文件。
+        _ => return,
+    }
+    for path in targets {
+        if path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            continue;
+        }
+        let meta = tokio::fs::metadata(&path).await;
+        let Ok(meta) = meta else { continue };
+        let result = if meta.is_dir() {
+            tokio::fs::remove_dir_all(&path).await
+        } else {
+            tokio::fs::remove_file(&path).await
+        };
+        if let Err(err) = result {
+            tracing::warn!(path = %path, %err, "删除本机下载文件失败");
+        }
+    }
+}
+
+/// 清掉一条视频的转写缓存和本机下载文件。
+pub async fn purge_cached_video(state: &AppState, url: &str) {
+    let normalized = urlnorm::normalize_url(url);
+    if normalized.is_empty() {
+        return;
+    }
+    let key = urlnorm::cache_key(&normalized);
+    let mut cleared = std::collections::HashSet::new();
+    for item in [normalized.as_str(), key.as_str()] {
+        if item.is_empty() || !cleared.insert(item.to_string()) {
+            continue;
+        }
+        let _ = crate::repositories::content::clear(&state.db, item).await;
+    }
+    // 下载目录按稳定地址命名，只按它删一次。
+    remove_saved_media(&key).await;
+}
+
+/// POST /api/v1/videos/forget —— 从合集、转写缓存和本机下载文件里删除这些视频。
+pub async fn forget(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> AppResult<Json<Value>> {
+    let raw = body
+        .get("urls")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::InvalidInput("请选择要删除的视频".into()))?;
+    if raw.len() > 200 {
+        return Err(AppError::InvalidInput("一次最多删除 200 个视频".into()));
+    }
+    let mut keys = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut targets = 0usize;
+    for item in raw {
+        let normalized = urlnorm::normalize_url(item.as_str().unwrap_or(""));
+        if normalized.is_empty() {
+            continue;
+        }
+        targets += 1;
+        let key = urlnorm::cache_key(&normalized);
+        for url in [normalized, key] {
+            if !url.is_empty() && seen.insert(url.clone()) {
+                keys.push(url);
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Err(AppError::InvalidInput("没有识别到要删除的视频".into()));
+    }
+    for url in &keys {
+        purge_cached_video(&state, url).await;
+    }
+    let removed = crate::repositories::collection::remove_urls_everywhere(&state.db, &keys).await?;
+    Ok(Json(
+        json!({ "ok": true, "removed": removed, "purged": targets }),
+    ))
 }

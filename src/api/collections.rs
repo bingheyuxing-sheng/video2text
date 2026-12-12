@@ -76,12 +76,34 @@ pub async fn get_one(
 }
 
 /// DELETE /api/v1/collections/{id}
+///
+/// 合集里的视频不再被其它合集引用时，一并清掉转写缓存和本机下载文件。
 pub async fn delete(
     State(state): State<Arc<AppState>>,
     AxPath(id): AxPath<String>,
 ) -> AppResult<Json<Value>> {
+    let urls = repo::get_collection(&state.db, &id)
+        .await?
+        .and_then(|c| c.get("items").and_then(Value::as_array).cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| item.get("url").and_then(Value::as_str).map(str::to_string))
+        .collect::<Vec<_>>();
     repo::delete_collection(&state.db, &id).await?;
-    Ok(Json(json!({ "ok": true })))
+    let still_used = repo::all_item_urls(&state.db).await?;
+    let mut purged_urls = Vec::new();
+    for url in urls {
+        if still_used.contains(&url) {
+            continue;
+        }
+        crate::api::videos::purge_cached_video(&state, &url).await;
+        purged_urls.push(url);
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "purged": purged_urls.len(),
+        "purgedUrls": purged_urls,
+    })))
 }
 
 /// 合集条目的元信息，对应 `app._collection_item_meta`。
@@ -117,6 +139,106 @@ async fn item_meta(state: &Arc<AppState>, url: &str, cookie: &str) -> Value {
     })
 }
 
+/// POST /api/v1/collections/import —— 用选集名称建合集，并把所选分集放进去。
+pub async fn import_items(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> AppResult<Response> {
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return Err(AppError::InvalidInput("请输入合集名称".into()));
+    }
+    let raw_items = body
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::InvalidInput("请选择要放进合集的视频".into()))?;
+    if raw_items.is_empty() {
+        return Err(AppError::InvalidInput("请选择要放进合集的视频".into()));
+    }
+    if raw_items.len() > 200 {
+        return Err(AppError::InvalidInput("一次最多放入 200 个视频".into()));
+    }
+    let fallback_author = body
+        .get("author")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let fallback_cover = body
+        .get("cover")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    // 先把条目全部解析好，避免链接全都无效时留下一个空合集。
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for item in raw_items {
+        let normalized =
+            urlnorm::normalize_url(item.get("url").and_then(Value::as_str).unwrap_or(""));
+        if normalized.is_empty() {
+            continue;
+        }
+        let url = urlnorm::stable_url(&normalized);
+        if url.is_empty() || !seen.insert(url.clone()) {
+            continue;
+        }
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(&url)
+            .to_string();
+        let author = item
+            .get("author")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(fallback_author.as_str())
+            .to_string();
+        let cover = item
+            .get("cover")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(fallback_cover.as_str())
+            .to_string();
+        let duration = item.get("duration").and_then(Value::as_i64).unwrap_or(0);
+        items.push(repo::CollectionItemInput {
+            url,
+            title,
+            author,
+            cover,
+            duration,
+        });
+    }
+    if items.is_empty() {
+        return Err(AppError::InvalidInput(
+            "没有识别到要放进合集的视频链接".into(),
+        ));
+    }
+    let id = match repo::find_collection_by_name(&state.db, &name).await? {
+        Some(id) => id,
+        None => repo::create_collection(&state.db, &name)
+            .await?
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    };
+    if id.is_empty() {
+        return Err(AppError::Internal("无法创建合集".into()));
+    }
+    repo::add_collection_items(&state.db, &id, &items).await?;
+    Ok(Json(
+        repo::get_collection(&state.db, &id)
+            .await?
+            .unwrap_or(Value::Null),
+    )
+    .into_response())
+}
+
 /// POST /api/v1/collections/{id}/items
 pub async fn add_item(
     State(state): State<Arc<AppState>>,
@@ -131,6 +253,7 @@ pub async fn add_item(
         return Err(AppError::NotFound("合集不存在".into()));
     }
     let url = canonical_url(&state, &url).await;
+    let url = urlnorm::stable_url(&url);
     let cookie = clean_cookie(body.get("cookie"));
     let meta = item_meta(&state, &url, &cookie).await;
     repo::add_collection_item(
@@ -167,6 +290,7 @@ pub async fn remove_item(
         return Err(AppError::InvalidInput("没有识别到视频链接".into()));
     }
     let url = canonical_url(&state, &url).await;
+    let url = urlnorm::stable_url(&url);
     repo::remove_collection_item(&state.db, &id, &url).await?;
     Ok(Json(
         repo::get_collection(&state.db, &id)

@@ -44,16 +44,12 @@ pub async fn resolve_target(url: &str) -> AppResult<Target> {
         .await
         .map_err(|e| AppError::ToolExecution(format!("无法展开抖音短链: {e}")))?;
     let text = String::from_utf8_lossy(&output.stdout);
-    extract_target(&text).ok_or_else(|| {
-        AppError::NotFound("解析不到作品 ID，链接可能失效".into())
-    })
+    extract_target(&text).ok_or_else(|| AppError::NotFound("解析不到作品 ID，链接可能失效".into()))
 }
 
 fn target_re() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)(share/note|note|video)/(\d{15,})").unwrap()
-    })
+    RE.get_or_init(|| regex::Regex::new(r"(?i)(share/note|note|video)/(\d{15,})").unwrap())
 }
 
 fn modal_re() -> &'static regex::Regex {
@@ -163,7 +159,8 @@ fn playwright_chrome() -> Option<String> {
         }
     }
     hits.sort_by_key(|(ver, _)| *ver);
-    hits.pop().map(|(_, path)| path.to_string_lossy().into_owned())
+    hits.pop()
+        .map(|(_, path)| path.to_string_lossy().into_owned())
 }
 
 fn profile_dir() -> PathBuf {
@@ -283,14 +280,7 @@ fn regex_hit(url: &str) -> bool {
 
 fn cookie_list(raw: &str) -> Vec<Value> {
     const SKIP: &[&str] = &[
-        "path",
-        "domain",
-        "expires",
-        "max-age",
-        "samesite",
-        "priority",
-        "secure",
-        "httponly",
+        "path", "domain", "expires", "max-age", "samesite", "priority", "secure", "httponly",
     ];
     let mut out = Vec::new();
     for part in raw.split(';') {
@@ -325,10 +315,8 @@ async fn capture_media(aweme_id: &str) -> AppResult<Capture> {
     let http = cdp_http();
     ensure_cdp(&http).await?;
     let base = cdp_base();
-    let blank = percent_encoding::utf8_percent_encode(
-        "about:blank",
-        percent_encoding::NON_ALPHANUMERIC,
-    );
+    let blank =
+        percent_encoding::utf8_percent_encode("about:blank", percent_encoding::NON_ALPHANUMERIC);
     let opened = open_tab(&http, &base, &blank.to_string()).await?;
     let ws_url = opened
         .get("webSocketDebuggerUrl")
@@ -528,10 +516,7 @@ async fn capture_media(aweme_id: &str) -> AppResult<Capture> {
     .await;
 
     if !tab_id.is_empty() {
-        let _ = http
-            .get(format!("{base}/json/close/{tab_id}"))
-            .send()
-            .await;
+        let _ = http.get(format!("{base}/json/close/{tab_id}")).send().await;
     }
     result
 }
@@ -789,7 +774,10 @@ async fn transcode_if_needed(dest: &Path) {
 }
 
 fn query_num(url: &str, key: &str) -> i64 {
-    let Some(query) = url.split_once('?').map(|(_, q)| q.split('#').next().unwrap_or(q)) else {
+    let Some(query) = url
+        .split_once('?')
+        .map(|(_, q)| q.split('#').next().unwrap_or(q))
+    else {
         return 0;
     };
     for pair in query.split('&') {
@@ -837,9 +825,7 @@ pub async fn probe(url: &str) -> AppResult<Value> {
         ));
     }
     if title.is_empty() {
-        return Err(AppError::NotFound(
-            "打开了抖音页面，但没有读到标题".into(),
-        ));
+        return Err(AppError::NotFound("打开了抖音页面，但没有读到标题".into()));
     }
     Ok(json!({
         "url": format!("https://www.douyin.com/video/{}", target.id),
