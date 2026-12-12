@@ -10,8 +10,15 @@ __pycache__/
 *.py[cod]
 static/downloads/
 static/shots/
+data/
 
 # 虚拟环境与系统文件
 .venv/
 venv/
 .DS_Store
+
+
+# Added by cargo
+
+/target
+bin/

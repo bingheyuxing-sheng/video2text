@@ -1,0 +1,238 @@
+//! 合集仓储（collections / collection_items 表）。
+//! 输出 JSON 字段命名与 Python `store` 保持一致（camelCase）。
+
+use serde_json::{json, Value};
+use sqlx::Row;
+use sqlx::SqlitePool;
+
+use crate::util::{now_ts, short_id};
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// 合集列表（含 itemCount/readyCount），等价于 `store.list_collections`。
+pub async fn list_collections(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT c.id, c.name, c.summary, c.created_at, c.updated_at,
+                COUNT(i.url) AS item_count,
+                COALESCE(SUM(CASE WHEN i.status = 'ready' THEN 1 ELSE 0 END), 0) AS ready_count
+         FROM collections c
+         LEFT JOIN collection_items i ON i.collection_id = c.id
+         GROUP BY c.id
+         ORDER BY c.updated_at DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    let out: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<String, _>("id"),
+                "name": r.get::<String, _>("name"),
+                "summary": r.get::<Option<String>, _>("summary").unwrap_or_default(),
+                "createdAt": r.get::<f64, _>("created_at"),
+                "updatedAt": r.get::<f64, _>("updated_at"),
+                "itemCount": r.get::<i64, _>("item_count"),
+                "readyCount": r.get::<i64, _>("ready_count"),
+            })
+        })
+        .collect();
+    Ok(Value::Array(out))
+}
+
+/// 创建合集，等价于 `store.create_collection`。
+pub async fn create_collection(pool: &SqlitePool, name: &str) -> Result<Value, sqlx::Error> {
+    let now = now_ts();
+    let name = truncate_chars(name.trim(), 80);
+    let name = if name.is_empty() {
+        "未命名合集".to_string()
+    } else {
+        name
+    };
+    let id = short_id();
+    sqlx::query("INSERT INTO collections(id, name, created_at, updated_at) VALUES(?, ?, ?, ?)")
+        .bind(&id)
+        .bind(&name)
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(json!({
+        "id": id, "name": name, "summary": "", "createdAt": now, "updatedAt": now,
+    }))
+}
+
+/// 删除合集及其条目，等价于 `store.delete_collection`。
+pub async fn delete_collection(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM collection_items WHERE collection_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM collections WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 读取合集（含 items），等价于 `store.get_collection`。
+pub async fn get_collection(pool: &SqlitePool, id: &str) -> Result<Option<Value>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT id, name, summary, created_at, updated_at FROM collections WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let items = sqlx::query(
+        "SELECT url, title, author, cover, duration, summary, status, error, added_at, updated_at
+         FROM collection_items WHERE collection_id = ? ORDER BY added_at ASC",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    let items: Vec<Value> = items
+        .iter()
+        .map(|r| {
+            json!({
+                "url": r.get::<String, _>("url"),
+                "title": r.get::<Option<String>, _>("title").unwrap_or_default(),
+                "author": r.get::<Option<String>, _>("author").unwrap_or_default(),
+                "cover": r.get::<Option<String>, _>("cover").unwrap_or_default(),
+                "duration": r.get::<Option<i64>, _>("duration").unwrap_or(0),
+                "summary": r.get::<Option<String>, _>("summary").unwrap_or_default(),
+                "status": r.get::<Option<String>, _>("status").unwrap_or_else(|| "pending".into()),
+                "error": r.get::<Option<String>, _>("error").unwrap_or_default(),
+                "addedAt": r.get::<f64, _>("added_at"),
+                "updatedAt": r.get::<f64, _>("updated_at"),
+            })
+        })
+        .collect();
+    Ok(Some(json!({
+        "id": row.get::<String, _>("id"),
+        "name": row.get::<String, _>("name"),
+        "summary": row.get::<Option<String>, _>("summary").unwrap_or_default(),
+        "createdAt": row.get::<f64, _>("created_at"),
+        "updatedAt": row.get::<f64, _>("updated_at"),
+        "items": items,
+    })))
+}
+
+/// 添加/更新合集条目并刷新合集时间，等价于 `store.add_collection_item`。
+pub async fn add_collection_item(
+    pool: &SqlitePool,
+    collection_id: &str,
+    url: &str,
+    title: &str,
+    author: &str,
+    cover: &str,
+    duration: i64,
+) -> Result<(), sqlx::Error> {
+    let now = now_ts();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO collection_items(collection_id, url, title, author, cover, duration, added_at, updated_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(collection_id, url) DO UPDATE SET
+             title=excluded.title, author=excluded.author, cover=excluded.cover,
+             duration=excluded.duration, updated_at=excluded.updated_at",
+    )
+    .bind(collection_id)
+    .bind(url)
+    .bind(truncate_chars(title, 300))
+    .bind(truncate_chars(author, 200))
+    .bind(truncate_chars(cover, 500))
+    .bind(duration)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE collections SET updated_at = ? WHERE id = ?")
+        .bind(now)
+        .bind(collection_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 移除合集条目，等价于 `store.remove_collection_item`。
+pub async fn remove_collection_item(
+    pool: &SqlitePool,
+    collection_id: &str,
+    url: &str,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM collection_items WHERE collection_id = ? AND url = ?")
+        .bind(collection_id)
+        .bind(url)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE collections SET updated_at = ? WHERE id = ?")
+        .bind(now_ts())
+        .bind(collection_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 更新条目状态字段，等价于 `store.update_collection_item`。
+pub async fn update_collection_item(
+    pool: &SqlitePool,
+    collection_id: &str,
+    url: &str,
+    summary: Option<&str>,
+    status: Option<&str>,
+    error: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let mut fields: Vec<&str> = Vec::new();
+    if summary.is_some() {
+        fields.push("summary = ?");
+    }
+    if status.is_some() {
+        fields.push("status = ?");
+    }
+    if error.is_some() {
+        fields.push("error = ?");
+    }
+    if fields.is_empty() {
+        return Ok(());
+    }
+    fields.push("updated_at = ?");
+    let sql = format!(
+        "UPDATE collection_items SET {} WHERE collection_id = ? AND url = ?",
+        fields.join(", ")
+    );
+    let mut query = sqlx::query(&sql);
+    if let Some(v) = summary {
+        query = query.bind(v);
+    }
+    if let Some(v) = status {
+        query = query.bind(v);
+    }
+    if let Some(v) = error {
+        query = query.bind(v);
+    }
+    query = query.bind(now_ts()).bind(collection_id).bind(url);
+    query.execute(pool).await?;
+    Ok(())
+}
+
+/// 保存合集总结，等价于 `store.save_collection_summary`。
+pub async fn save_collection_summary(
+    pool: &SqlitePool,
+    collection_id: &str,
+    summary: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE collections SET summary = ?, updated_at = ? WHERE id = ?")
+        .bind(summary)
+        .bind(now_ts())
+        .bind(collection_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

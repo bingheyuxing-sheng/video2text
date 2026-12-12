@@ -6,7 +6,7 @@
 
 ## 功能
 
-- **文字稿**：官方/AI 字幕优先，秒出逐句结果；没有字幕时用 faster-whisper 本地转写，长音频按 CPU 核数分片并行，进度与预计剩余时间实时上报。
+- **文字稿**：官方/AI 字幕优先，秒出逐句结果；没有字幕时走云端 Whisper 或本地 whisper.cpp 转写，进度与预计剩余时间实时上报。
 - **AI 总结**：支持标准总结、精简要点、详细笔记、学术摘要、小红书笔记、口播文案和自定义模板；可设置输出语言、详细度、Emoji、时间戳与额外要求，结果按设置组合缓存。
 - **章节总结**：时间线模式复用平台章节，主题模式按主题重新划分；支持输入聚焦主题（如「原理, 训练方法, 社会影响」），逐章生成摘要与全片总览。
 - **思维导图**：从 AI 总结自动生成可交互 SVG；点击有子节点的节点可折叠，点击时间点可跳转播放器，支持缩放、拖拽和导出 SVG。
@@ -24,14 +24,16 @@
 
 ## 快速开始
 
+后端为单一 Rust 二进制（axum + tokio + sqlx），依赖系统工具 `yt-dlp`、`ffmpeg`、`ffprobe`；本地语音转写另需 `bin/whisper-cli` 与 `models/ggml-*.bin`（见「限制」一节的安装示例）。
+
 ```bash
 cd video2text
-pip install -r requirements.txt
 cp .env.example .env   # 可选：模型 Key、B站 Cookie
-python3 app.py
+cargo build --release
+./target/release/video2text
 ```
 
-打开 http://127.0.0.1:8000 ，也支持 `?url=<视频链接>` 自动提取。
+开发模式：`cargo run`。打开 http://127.0.0.1:8000 ，也支持 `?url=<视频链接>` 自动提取。
 
 右上角齿轮可配置任意 OpenAI 兼容模型（接口地址 / API Key / 模型名）。配置只保存在浏览器 `localStorage`，生成内容时随请求临时传给本地服务使用，不写入服务器、不落盘；也可以继续用 `.env` 配置全局默认模型。
 
@@ -41,39 +43,38 @@ python3 app.py
 
 | 接口 | 说明 |
 | --- | --- |
-| `POST /api/transcript` | 文字稿 SSE：`stage` / `progress` / `meta` / `transcript` / `done` / `error` |
-| `POST /api/analyze` | AI 总结 SSE：`delta` / `summary` / `chapters` / `done`，支持 `options` 模板设置 |
-| `POST /api/chapters` | 章节总结 SSE：`result` 含总览与逐章摘要，支持 `mode=timeline|thematic`、`focusTopics` |
-| `POST /api/translate` | 双语字幕 SSE：`progress` / `translated`（分批回填）/ `done`，支持 `lang` |
-| `POST /api/polish` | 文字稿润色 SSE：`result` 返回 `{paragraphs:[{start,end,text,polished}]}` |
-| `POST /api/proofread` | 字幕校对 SSE：`result` 返回 `{lines:[{start,end,text}]}` |
-| `POST /api/highlights` | 高光笔记 SSE：`result` 返回 `{title,highlights:[{start,end,title,quote,comment}]}` |
-| `POST /api/screenshots` | 章节截图 SSE：`result` 返回 `{screenshots:[{success,timestamp,url}]}`，图片存放在 `static/shots/` |
-| `POST /api/download` | 视频/音频下载 SSE：`progress` / `result`（`{url,filename,size}`）/ `done`，文件存放在 `static/downloads/` |
-| `GET /api/collections` | 合集列表（含视频数、已总结数） |
-| `POST /api/collections` | 新建合集 `{name}` |
-| `GET /api/collections/{id}` | 合集详情与视频列表 |
-| `POST /api/collections/{id}/items` | 加入当前视频 `{url}` |
-| `DELETE /api/collections/{id}/items` | 移除视频 `{url}` |
-| `POST /api/collections/{id}/summarize` | 批量总结 + 聚合总结 SSE：`stage` / `progress` / `item` / `delta` / `summary` / `done` |
-| `POST /api/collections/{id}/chat` | 合集问答 SSE：`delta` / `done` |
-| `POST /api/chat` | 视频对话 SSE：`delta` / `done`，请求体带 `messages` |
-| `POST /api/article` | 文章改写 SSE：`delta` / `done` |
-| `GET /api/health` | 当前模型与免费通道状态 |
+| `POST /api/v1/videos/transcript` | 文字稿 SSE：`stage` / `progress` / `meta` / `transcript` / `done` / `error` |
+| `POST /api/v1/videos/analyze` | AI 总结 SSE：`delta` / `summary` / `chapters` / `done`，支持 `options` 模板设置 |
+| `POST /api/v1/videos/chapters` | 章节总结 SSE：`result` 含总览与逐章摘要，支持 `mode=timeline|thematic`、`focusTopics` |
+| `POST /api/v1/videos/translate` | 双语字幕 SSE：`progress` / `translated`（分批回填）/ `done`，支持 `lang` |
+| `POST /api/v1/videos/polish` | 文字稿润色 SSE：`result` 返回 `{paragraphs:[{start,end,text,polished}]}` |
+| `POST /api/v1/videos/proofread` | 字幕校对 SSE：`result` 返回 `{lines:[{start,end,text}]}` |
+| `POST /api/v1/videos/highlights` | 高光笔记 SSE：`result` 返回 `{title,highlights:[{start,end,title,quote,comment}]}` |
+| `POST /api/v1/videos/screenshots` | 章节截图 SSE：`result` 返回 `{screenshots:[{success,timestamp,url}]}`，图片存放在 `static/shots/` |
+| `POST /api/v1/videos/download` | 视频/音频下载 SSE：`progress` / `result`（`{url,filename,size}`）/ `done`，文件存放在 `static/downloads/` |
+| `GET /api/v1/collections` | 合集列表（含视频数、已总结数） |
+| `POST /api/v1/collections` | 新建合集 `{name}` |
+| `GET /api/v1/collections/{id}` | 合集详情与视频列表 |
+| `POST /api/v1/collections/{id}/items` | 加入当前视频 `{url}` |
+| `DELETE /api/v1/collections/{id}/items` | 移除视频 `{url}` |
+| `POST /api/v1/collections/{id}/summarize` | 批量总结 + 聚合总结 SSE：`stage` / `progress` / `item` / `delta` / `summary` / `done` |
+| `POST /api/v1/collections/{id}/chat` | 合集问答 SSE：`delta` / `done` |
+| `POST /api/v1/videos/chat` | 视频对话 SSE：`delta` / `done`，请求体带 `messages` |
+| `POST /api/v1/videos/article` | 文章改写 SSE：`delta` / `done` |
+| `GET /api/v1/health` | 当前模型与免费通道状态 |
 
 ## 测试
 
-合集功能的单元测试使用 Python 标准库 `unittest`，不依赖网络或真实模型：
-
 ```bash
-python3 -m unittest discover -s tests -v
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
 
 覆盖内容：
 
-- `tests/test_collections_store.py`：合集的创建、列表、详情、重复加入去重、状态/总结更新、移除、级联删除。
-- `tests/test_collections_service.py`：合集上下文拼接与截断、聚合总结提示词、合集问答上下文与最近 10 条消息限制。
-- `tests/test_collections_api.py`：合集 CRUD、参数校验、批量总结 SSE（含复用已缓存总结）、聚合总结、合集问答与空合集错误。
+- `tests/behavior.rs`：以 `tests/fixtures/behavior.json`（从旧 Python 版运行时导出的行为夹具）为基准，断言 URL 规范化、总结选项清洗与变体键、章节解析与等分兜底、字幕解析/合并、平台识别、文稿截断、LLM 配置合并等纯逻辑逐字一致。
+- `tests/store_repo.rs`：内容/功能缓存读写、合集 CRUD 形状对齐，以及直接读取旧 `cache.db` 副本的历史数据兼容验证。
 
 ## 参考站点逆向
 
@@ -135,24 +136,21 @@ Nuxt 前端，接口在 `https://api.nowtext.ai`，请求/响应都用 AES-GCM �
 ## 结构
 
 ```
-app.py               FastAPI：文字稿 / 总结 / 章节 / 翻译 / 对话 / 文章 SSE
-core/extractor.py    链接解析：参考站已收录字幕 → B站官方接口 → yt-dlp → 本地 ASR
-core/source_api.py   参考站 tRPC 客户端（superjson、公开字幕/总结/章节）
-core/summarizer.py   总结模板、提示词与章节 JSON 解析
-core/features.py     章节总结、字幕翻译、润色、高光、视频对话、文章改写
-core/collections.py  合集聚合总结与合集问答
-core/shots.py        按时间点抓取 B 站视频画面（ffmpeg）
-core/downloader.py   视频/音频下载与 ffmpeg 合并
-core/llm.py          OpenAI 兼容流式客户端（OpenAI/DeepSeek/Ollama/免费通道）
-core/store.py        sqlite 缓存：内容 + 总结/章节/翻译/文章
-static/              原生前端：播放器、文字稿、总结、章节、导图、双语、对话、文章
+src/main.rs            服务入口：配置、日志、AppState、路由
+src/config.rs          运行配置（环境变量 → .env → 默认值）
+src/api/               HTTP 层：videos / ai / collections / media / health（SSE）
+src/domain/            纯逻辑：URL 规范化、字幕解析、章节兜底、参数清洗
+src/services/          业务编排：extractor / asr / llm / summarizer / features / collections / downloader / screenshots
+src/repositories/      sqlite 仓储：内容 + 总结/章节/翻译/文章 + 合集
+src/integrations/      外部集成：参考站 tRPC、B 站官方接口（WBI）、yt-dlp/ffmpeg
+static/                原生前端：播放器、文字稿、总结、章节、导图、双语、对话、文章
 ```
 
 ## 文字稿流程
 
-1. `POST /api/transcript` → 解析元信息（封面/作者/时长）。
+1. `POST /api/v1/videos/transcript` → 解析元信息（封面/作者/时长）。
 2. 优先取平台字幕：参考站已收录视频的 `subtitleUrl` 或 `content.cachedSubtitles`，或配置 `BILIBILI_COOKIE` 后的 B 站官方字幕。
-3. 没有字幕 → yt-dlp 下载音频 → ffmpeg 转 16k wav → faster-whisper 转写（简体 + 自动补句号）。
+3. 没有字幕 → yt-dlp/B 站 DASH 下载音频 → ffmpeg 转 16k wav → whisper-cli 本地转写（VAD 跳过音乐静音、简体输出、自动按标点切成逐句短句）；配置 `OPENAI_API_KEY` 时优先云端 Whisper。
 4. 结果按句返回（`start/end/text`），前端按行渲染，点击句子跳转播放，可复制、导出 TXT/SRT。
 5. 内容写入 sqlite，第二次访问秒开。
 
@@ -165,4 +163,19 @@ static/              原生前端：播放器、文字稿、总结、章节、�
 - 下载默认选择 720p 以内的最高画质，文件缓存在 `static/downloads/<bvid>/`；长视频会占用较多磁盘，可在不需要时手动清理。
 - 手动字幕编辑仅保存在当前浏览器，不会写回参考站或 B 站；清理浏览器数据会丢失修改。
 - 合集批量总结会优先复用参考站已收录视频的公开总结；没有缓存时才本地转写并调用模型，因此新视频较多时耗时较长。合集数据保存在本地 sqlite，不上传。
-- 本地 ASR 首次需下载 `small` 模型（约 460MB，来自 hf-mirror）。实测 16 核 CPU：单路约 1.5 倍实时，5 路并行约 4.4 倍实时（11.5 分钟视频 455s → 157s）。并行路数可用 `ASR_WORKERS` 固定，默认按核数与时长自动选择；过短的音频仍走单路，避免切分损害效果。
+- 本地 ASR 使用 whisper.cpp：需要 `whisper-cli` 可执行文件（放在 `bin/whisper-cli` 或 PATH 中）、`models/ggml-*.bin` 语音模型（推荐 `ggml-small-q5_1.bin`，约 180MB），以及可选的 silero VAD 模型（`models/ggml-silero-v5.1.2.bin`，用于跳过音乐/静音、抑制重复幻觉）。`ASR_MODEL` 指定优先匹配的模型名，`WHISPER_CLI` / `WHISPER_VAD_MODEL` 可覆盖路径。缺少组件时健康检查会明确报告。
+
+  安装示例：
+
+  ```bash
+  git clone --depth 1 https://github.com/ggerganov/whisper.cpp /tmp/whisper.cpp
+  cmake -B /tmp/whisper.cpp/build -S /tmp/whisper.cpp -DCMAKE_BUILD_TYPE=Release
+  cmake --build /tmp/whisper.cpp/build -j"$(nproc)" --target whisper-cli
+  mkdir -p bin models && cp /tmp/whisper.cpp/build/bin/whisper-cli bin/
+  curl -L -o models/ggml-small-q5_1.bin \
+    https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
+  curl -L -o models/ggml-silero-v5.1.2.bin \
+    https://hf-mirror.com/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin
+  ```
+
+  实测 16 核 CPU + `small-q5_1`：87 秒视频约 9 秒转完。whisper.cpp 的线程数超过物理核数会因超线程争抢慢数倍，程序内部已限制在 8 路以内。
