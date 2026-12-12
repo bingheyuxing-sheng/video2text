@@ -55,18 +55,76 @@ pub async fn streams(http: &reqwest::Client, url: &str) -> AppResult<Value> {
                 .unwrap_or_default()
         })
         .unwrap();
-    let title = data
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or(&bvid)
-        .to_string();
+    let video_urls = dash_urls(video);
+    let audio_urls = dash_urls(audio);
+    if video_urls.is_empty() || audio_urls.is_empty() {
+        return Err(AppError::ExternalService("无法获取视频或音频流".into()));
+    }
+    let target = bilibili::page_target(&data, url);
+    let title = if target.page_count > 1 {
+        episode_filename(target.page, &target.title)
+    } else if !target.title.is_empty() {
+        target.title
+    } else {
+        data.get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(&bvid)
+            .to_string()
+    };
+    let duration = if target.duration > 0 {
+        target.duration
+    } else {
+        data.get("duration").and_then(Value::as_i64).unwrap_or_default()
+    };
     Ok(json!({
         "bvid": bvid,
         "title": title,
-        "video": video.get("baseUrl").and_then(Value::as_str).unwrap_or(""),
-        "audio": audio.get("baseUrl").and_then(Value::as_str).unwrap_or(""),
-        "duration": data.get("duration").and_then(Value::as_i64).unwrap_or_default(),
+        "page": target.page.max(1),
+        "pageCount": target.page_count.max(1),
+        "video": video_urls[0],
+        "audio": audio_urls[0],
+        "videoUrls": video_urls,
+        "audioUrls": audio_urls,
+        "duration": duration,
     }))
+}
+
+/// 分集文件名带上集数，标题里已经有 `65_` 时不再重复加一次。
+fn episode_filename(page: i64, title: &str) -> String {
+    let padded = format!("{page:02}_");
+    let plain = format!("{page}_");
+    if title.starts_with(&padded) || title.starts_with(&plain) || title.starts_with(&format!("{page} ")) {
+        title.to_string()
+    } else {
+        format!("{padded}{title}")
+    }
+}
+
+/// 主地址后面跟着备用地址。bilivideo 的节点优先，避开会直接 403 的第三方 CDN。
+fn dash_urls(item: &Value) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut push = |value: &str| {
+        if value.is_empty() || urls.iter().any(|existing| existing == value) {
+            return;
+        }
+        urls.push(value.to_string());
+    };
+    for key in ["baseUrl", "base_url"] {
+        if let Some(url) = item.get(key).and_then(Value::as_str) {
+            push(url);
+        }
+    }
+    for key in ["backupUrl", "backup_url"] {
+        if let Some(list) = item.get(key).and_then(Value::as_array) {
+            for url in list {
+                if let Some(url) = url.as_str() {
+                    push(url);
+                }
+            }
+        }
+    }
+    urls.sort_by_key(|url| !url.contains("bilivideo.com"));
+    urls
 }
 
 async fn download_file(
@@ -78,6 +136,7 @@ async fn download_file(
     let resp = http
         .get(url)
         .header("referer", "https://www.bilibili.com")
+        .header("origin", "https://www.bilibili.com")
         .header("user-agent", UA)
         .timeout(Duration::from_secs(600))
         .send()
@@ -99,7 +158,57 @@ async fn download_file(
         progress(done, total);
     }
     tokio::io::AsyncWriteExt::flush(&mut file).await?;
-    Ok(done)
+        Ok(done)
+}
+
+fn media_urls(info: &Value, plural: &str, single: &str) -> Vec<String> {
+    let mut urls: Vec<String> = info
+        .get(plural)
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .filter(|item| !item.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if urls.is_empty() {
+        if let Some(url) = info.get(single).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            urls.push(url.to_string());
+        }
+    }
+    urls
+}
+
+fn can_retry(err: &AppError) -> bool {
+    let message = err.user_message();
+    message.contains("403") || message.contains("404") || message.contains("Forbidden")
+}
+
+async fn download_any<F>(
+    http: &reqwest::Client,
+    urls: &[String],
+    path: &str,
+    progress: &mut F,
+) -> AppResult<i64>
+where
+    F: FnMut(i64, i64) + Send,
+{
+    let mut last = AppError::ExternalService("无法下载媒体流".into());
+    if urls.is_empty() {
+        return Err(last);
+    }
+    for url in urls {
+        match download_file(http, url, path, &mut *progress).await {
+            Ok(size) => return Ok(size),
+            Err(err) if can_retry(&err) => {
+                let _ = tokio::fs::remove_file(path).await;
+                last = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last)
 }
 
 async fn merge(video_path: &str, audio_path: &str, out_path: &str) -> AppResult<()> {
@@ -138,7 +247,7 @@ async fn merge(video_path: &str, audio_path: &str, out_path: &str) -> AppResult<
     Ok(())
 }
 
-fn safe_name(title: &str, ext: &str) -> String {
+pub(crate) fn safe_name(title: &str, ext: &str) -> String {
     let name: String = title
         .chars()
         .map(|c| {
@@ -185,17 +294,25 @@ pub async fn prepare(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
-    let outdir = format!("{ROOT}/{safe_id}");
-    tokio::fs::create_dir_all(&outdir).await?;
+    let page = info["page"].as_i64().unwrap_or(1).max(1);
+    let page_count = info["pageCount"].as_i64().unwrap_or(1).max(1);
     let ext = if kind == "audio" { ".m4a" } else { ".mp4" };
-    let out_path = format!("{outdir}/{kind}{ext}");
+    let leaf = if page_count > 1 {
+        format!("p{page:02}/{kind}{ext}")
+    } else {
+        format!("{kind}{ext}")
+    };
+    let out_path = format!("{ROOT}/{safe_id}/{leaf}");
+    if let Some(parent) = std::path::Path::new(&out_path).parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
     let filename = safe_name(info["title"].as_str().unwrap_or(""), ext);
-    let public_url = format!("/static/downloads/{bvid}/{kind}{ext}");
+    let public_url = format!("/static/downloads/{bvid}/{leaf}");
 
     if let Ok(meta) = tokio::fs::metadata(&out_path).await {
         if meta.len() > 0 && !refresh {
             return Ok(json!({
-                "url": public_url, "filename": filename,
+                "url": public_url, "filename": filename, "path": out_path,
                 "size": meta.len() as i64, "title": info["title"],
             }));
         }
@@ -207,72 +324,72 @@ pub async fn prepare(
             let _ = tx.send((stage.to_string(), pct, message.to_string()));
         }
     };
+    let video_urls = media_urls(&info, "videoUrls", "video");
+    let audio_urls = media_urls(&info, "audioUrls", "audio");
     if kind == "audio" {
         report("download", 5, "正在下载音频…");
         let audio_path = format!("{}/audio.m4a", tmp.path().to_string_lossy());
-        download_file(
-            http,
-            info["audio"].as_str().unwrap_or(""),
-            &audio_path,
-            |done, total| {
-                if total > 0 {
-                    report(
-                        "download",
-                        ((done as f64 / total as f64 * 90.0) as i64 + 5).min(95),
-                        "正在下载音频…",
-                    );
-                }
-            },
-        )
+        download_any(http, &audio_urls, &audio_path, &mut |done, total| {
+            if total > 0 {
+                report(
+                    "download",
+                    ((done as f64 / total as f64 * 90.0) as i64 + 5).min(95),
+                    "正在下载音频…",
+                );
+            }
+        })
         .await?;
-        tokio::fs::copy(&audio_path, &out_path).await?;
+        publish_file(&audio_path, &out_path).await?;
     } else {
         let video_path = format!("{}/video.m4s", tmp.path().to_string_lossy());
         let audio_path = format!("{}/audio.m4s", tmp.path().to_string_lossy());
         report("download", 3, "正在下载视频画面…");
-        download_file(
-            http,
-            info["video"].as_str().unwrap_or(""),
-            &video_path,
-            |done, total| {
-                if total > 0 {
-                    report(
-                        "download",
-                        ((done as f64 / total as f64 * 65.0) as i64 + 3).min(70),
-                        "正在下载视频画面…",
-                    );
-                }
-            },
-        )
+        download_any(http, &video_urls, &video_path, &mut |done, total| {
+            if total > 0 {
+                report(
+                    "download",
+                    ((done as f64 / total as f64 * 65.0) as i64 + 3).min(70),
+                    "正在下载视频画面…",
+                );
+            }
+        })
         .await?;
         report("download", 72, "正在下载音频…");
-        download_file(
-            http,
-            info["audio"].as_str().unwrap_or(""),
-            &audio_path,
-            |done, total| {
-                if total > 0 {
-                    report(
-                        "download",
-                        (72 + (done as f64 / total as f64 * 15.0) as i64).min(88),
-                        "正在下载音频…",
-                    );
-                }
-            },
-        )
+        download_any(http, &audio_urls, &audio_path, &mut |done, total| {
+            if total > 0 {
+                report(
+                    "download",
+                    (72 + (done as f64 / total as f64 * 15.0) as i64).min(88),
+                    "正在下载音频…",
+                );
+            }
+        })
         .await?;
         report("merge", 92, "正在合并音视频…");
         let merged = format!("{}/out.mp4", tmp.path().to_string_lossy());
         merge(&video_path, &audio_path, &merged).await?;
-        tokio::fs::copy(&merged, &out_path).await?;
+        publish_file(&merged, &out_path).await?;
     }
     let size = tokio::fs::metadata(&out_path)
         .await
         .map(|m| m.len() as i64)
         .unwrap_or_default();
     Ok(json!({
-        "url": public_url, "filename": filename, "size": size, "title": info["title"],
+        "url": public_url, "filename": filename, "path": out_path,
+        "size": size, "title": info["title"],
     }))
+}
+
+/// 先写入旁边的临时文件，完成后再换名，避免中断后留下半截文件被当成已下载。
+async fn publish_file(src: &str, dest: &str) -> AppResult<()> {
+    let partial = format!("{dest}.part");
+    let _ = tokio::fs::remove_file(&partial).await;
+    tokio::fs::copy(src, &partial).await?;
+    if tokio::fs::rename(&partial, dest).await.is_err() {
+        tokio::fs::copy(&partial, dest).await?;
+        let _ = tokio::fs::remove_file(&partial).await;
+    }
+    Ok(())
 }
 
 async fn prepare_douyin(
@@ -408,4 +525,31 @@ async fn extract_audio(video: &str, audio: &str) -> AppResult<()> {
         return Err(AppError::ToolExecution("没有提取到音频".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dash_urls;
+    use serde_json::json;
+
+    #[test]
+    fn dash_urls_try_bilivideo_before_other_hosts() {
+        let item = json!({
+            "baseUrl": "https://zz10.yirujs.com/a.m4s",
+            "backupUrl": [
+                "https://upos-sz-mirrorhw.bilivideo.com/a.m4s",
+                "https://zz10.yirujs.com/a.m4s"
+            ]
+        });
+        let urls = dash_urls(&item);
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].contains("bilivideo.com"));
+    }
+
+    #[test]
+    fn episode_filename_does_not_repeat_the_page_number() {
+        assert_eq!(super::episode_filename(65, "65_测试容器上的微服务"), "65_测试容器上的微服务");
+        assert_eq!(super::episode_filename(1, "01_教程简介"), "01_教程简介");
+        assert_eq!(super::episode_filename(2, "docker为什么出现"), "02_docker为什么出现");
+    }
 }
