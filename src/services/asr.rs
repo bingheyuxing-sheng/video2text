@@ -71,19 +71,18 @@ pub fn whisper_cli_path() -> Option<String> {
     crate::util::tool_exists("whisper-cli").then(|| "whisper-cli".to_string())
 }
 
-/// 查找 whisper.cpp 的 ggml 模型：精确名 → 量化变体 → 任意 ggml 模型。
-pub fn find_ggml_model() -> Option<std::path::PathBuf> {
+/// 在 models/ 里按模型族找 ggml 文件：精确名优先，其次量化变体。
+fn find_model_family(family: &str) -> Option<std::path::PathBuf> {
     let dir = std::path::Path::new("models");
     let Ok(entries) = std::fs::read_dir(dir) else {
         return None;
     };
-    let wanted = format!("ggml-{}.bin", settings().asr_model);
-    let quantized = format!("ggml-{}-", settings().asr_model);
+    let wanted = format!("ggml-{family}.bin");
+    let quantized = format!("ggml-{family}-");
     let mut quant_hit: Option<std::path::PathBuf> = None;
-    let mut fallback: Option<std::path::PathBuf> = None;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("ggml-") || !name.ends_with(".bin") {
+        if !name.starts_with("ggml-") || !name.ends_with(".bin") || name.contains("silero") {
             continue;
         }
         if name == wanted {
@@ -92,11 +91,133 @@ pub fn find_ggml_model() -> Option<std::path::PathBuf> {
         if quant_hit.is_none() && name.starts_with(&quantized) {
             quant_hit = Some(entry.path());
         }
-        if fallback.is_none() {
-            fallback = Some(entry.path());
+    }
+    quant_hit
+}
+
+/// whisper-cli 是否链上了 CUDA 后端。有 3060 时用它跑更大的模型。
+pub fn whisper_cuda_ready() -> bool {
+    let Some(cli) = whisper_cli_path() else {
+        return false;
+    };
+    let Ok(out) = std::process::Command::new("ldd").arg(&cli).output() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if !line.contains("libggml.so") {
+            continue;
+        }
+        let Some(rest) = line.split("=>").nth(1) else {
+            continue;
+        };
+        let Some(path) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if path == "not" {
+            continue;
+        }
+        if let Some(dir) = std::path::Path::new(path).parent() {
+            if dir.join("libggml-cuda.so").is_file() {
+                return true;
+            }
         }
     }
-    quant_hit.or(fallback)
+    false
+}
+
+/// 查找 whisper.cpp 的 ggml 模型。
+/// 显卡可用且存在 large-v3-turbo 时优先用它：比 small 准，在 3060 上仍比 CPU small 快。
+pub fn find_ggml_model() -> Option<std::path::PathBuf> {
+    if whisper_cuda_ready() {
+        if let Some(path) = find_model_family("large-v3-turbo") {
+            return Some(path);
+        }
+    }
+    if let Some(path) = find_model_family(&settings().asr_model) {
+        return Some(path);
+    }
+    let dir = std::path::Path::new("models");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("ggml-") && name.ends_with(".bin") && !name.contains("silero") {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+/// 让子进程找得到 CUDA 运行库。优先沿 whisper-cli 的 RUNPATH，其次本机已解压的 toolkit。
+fn whisper_ld_library_path(cli: &str) -> Option<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    if let Ok(out) = std::process::Command::new("readelf")
+        .args(["-d", cli])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if !(line.contains("RPATH") || line.contains("RUNPATH")) {
+                continue;
+            }
+            if let Some(start) = line.find('[') {
+                if let Some(end) = line[start + 1..].find(']') {
+                    for dir in line[start + 1..start + 1 + end].split(':') {
+                        if !dir.is_empty() && !dirs.iter().any(|d| d == dir) {
+                            dirs.push(dir.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const CANDIDATES: &[&str] = &[
+        "/home/bhyx/tools/cuda-root/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/x86_64-linux-gnu",
+    ];
+    for dir in CANDIDATES {
+        if std::path::Path::new(dir).join("libcudart.so.12").is_file()
+            && !dirs.iter().any(|d| d == dir)
+        {
+            dirs.push((*dir).to_string());
+        }
+    }
+    if let Ok(current) = std::env::var("LD_LIBRARY_PATH") {
+        if !current.is_empty() {
+            dirs.push(current);
+        }
+    }
+    if dirs.is_empty() {
+        None
+    } else {
+        Some(dirs.join(":"))
+    }
+}
+
+fn whisper_command(cli: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(cli);
+    if let Some(path) = whisper_ld_library_path(cli) {
+        cmd.env("LD_LIBRARY_PATH", path);
+    }
+    cmd
+}
+
+/// 给界面看的模型名，例如 `large-v3-turbo-q5_0`。
+pub fn asr_model_label() -> String {
+    find_ggml_model()
+        .and_then(|path| {
+            path.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+        })
+        .map(|name| {
+            name.trim_start_matches("ggml-")
+                .trim_end_matches(".bin")
+                .to_string()
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| settings().asr_model.clone())
 }
 
 /// 查找 silero VAD 模型（用于跳过音乐/静音，抑制重复幻觉）。
@@ -206,10 +327,21 @@ pub async fn whisper_cpp(
         ytdlp::to_wav(&audio, &wav).await?;
     }
     let duration = ytdlp::probe_duration(&wav).await;
-    let eta = (duration >= 300.0).then(|| duration / 2.0);
+    let cuda = whisper_cuda_ready();
+    // CPU 上按半速估剩余时间；3060 上同一段音频大约快一个数量级。
+    let eta = if cuda {
+        (duration >= 30.0).then(|| (duration / 15.0).max(2.0))
+    } else {
+        (duration >= 300.0).then(|| duration / 2.0)
+    };
 
     if let Some(tx) = progress {
-        let _ = tx.send((50, "正在加载语音模型并识别…".into(), eta));
+        let message = if cuda {
+            "正在用显卡识别…"
+        } else {
+            "正在加载语音模型并识别…"
+        };
+        let _ = tx.send((50, message.into(), eta));
     }
 
     // whisper.cpp 用 -of 指定输出前缀，-oj 才会生成 <前缀>.json
@@ -231,7 +363,7 @@ pub async fn whisper_cpp(
         "zh".into(),
         "--prompt".into(),
         "以下是普通话内容，请使用简体中文，并添加标点符号。".into(),
-        // beam=1 且 best-of=1 走贪心解码。beam 5 会把同一段音频解码多遍，是转写耗时的大头。
+        // 贪心解码。准确率靠显卡上的 large-v3-turbo，不靠把同一段音频解码多遍。
         "-bs".into(),
         "1".into(),
         "-bo".into(),
@@ -251,7 +383,7 @@ pub async fn whisper_cpp(
         args.push(vad.to_string_lossy().into_owned());
     }
     let budget = std::time::Duration::from_secs((duration.max(60.0) * 4.0).max(600.0) as u64);
-    let mut child = tokio::process::Command::new(&cli)
+    let mut child = whisper_command(&cli)
         .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -306,7 +438,7 @@ pub async fn whisper_cpp(
         if let Some(tx) = progress {
             let _ = tx.send((50, "静音过滤后没有文字，正在完整识别…".into(), eta));
         }
-        let mut child = tokio::process::Command::new(&cli)
+        let mut child = whisper_command(&cli)
             .args(&base_args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
