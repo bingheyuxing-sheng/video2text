@@ -1,6 +1,7 @@
 //! HTTP 路由组装。
 
 pub mod ai;
+pub mod batch;
 pub mod collections;
 pub mod health;
 pub mod media;
@@ -17,7 +18,10 @@ use crate::state::AppState;
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health::health))
+        .route("/api/v1/videos/resolve", post(batch::resolve))
+        .route("/api/v1/videos/episodes", post(batch::episodes))
         .route("/api/v1/videos/transcript", post(videos::transcript))
+        .route("/api/v1/videos/transcripts", post(batch::transcripts))
         .route("/api/v1/videos/analyze", post(ai::analyze))
         .route("/api/v1/videos/chapters", post(ai::chapters))
         .route("/api/v1/videos/polish", post(ai::polish))

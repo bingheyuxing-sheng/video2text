@@ -135,7 +135,12 @@ async fn extract_bilibili(
     // 官方接口和参考站同时请求。任一端已经带上标题和字幕就立刻返回，
     // 不再等另一端（参考站慢或超时时，这条路径会从几十秒变成一次 B 站往返）。
     let native_fut = bilibili::bili_native(http, &url);
+    let page_no = crate::urlnorm::page_of(&url);
     let remote_fut = async {
+        // 参考站缓存不区分分 P，第 2 集及以后不能拿第 1 集的字幕来充数。
+        if page_no > 1 {
+            return Err(AppError::ExternalService("分集不使用整片缓存".into()));
+        }
         if !settings().reuse_remote_cache {
             return Err(AppError::ExternalService("已关闭参考站缓存".into()));
         }
@@ -151,12 +156,12 @@ async fn extract_bilibili(
     loop {
         if let Some(Ok(content)) = native_done.as_ref() {
             if transcript_ready(content) {
-                return Ok(finish(content.clone(), &url));
+                return Ok(ensure_page_url(finish(content.clone(), &url), &url));
             }
         }
         if let Some(Ok(content)) = remote_done.as_ref() {
             if transcript_ready(content) {
-                return Ok(finish(content.clone(), &url));
+                return Ok(ensure_page_url(finish(content.clone(), &url), &url));
             }
         }
         if native_done.is_some() && remote_done.is_some() {
@@ -203,7 +208,27 @@ async fn extract_bilibili(
             "无法解析该视频，请确认链接可公开访问".into(),
         ));
     }
-    Ok(finish(content, url))
+    Ok(ensure_page_url(finish(content, url), url))
+}
+
+/// 分 P 的缓存地址必须带上集数。上游若把链接收成不带 `p` 的 BV，会把后面几集写进第 1 集。
+fn ensure_page_url(mut content: Value, request_url: &str) -> Value {
+    let page = crate::urlnorm::page_of(request_url);
+    if page <= 1 || crate::urlnorm::platform_of(request_url) != "bilibili" {
+        return content;
+    }
+    let bvid = crate::urlnorm::bvid_of(request_url).or_else(|| {
+        content
+            .get("videoId")
+            .and_then(Value::as_str)
+            .filter(|s| s.starts_with("BV"))
+            .map(str::to_string)
+    });
+    if let Some(bvid) = bvid {
+        content["url"] = Value::String(crate::urlnorm::bili_canonical(&bvid, page));
+        content["page"] = Value::from(page);
+    }
+    content
 }
 
 fn transcript_ready(content: &Value) -> bool {
@@ -404,7 +429,7 @@ pub async fn transcribe_if_needed(
         match whisper_result {
             Ok(subs) if !subs.is_empty() => {
                 content["subtitles"] = Value::Array(subs);
-                content["subtitleSource"] = Value::String(format!("asr:{}", settings().asr_model));
+                content["subtitleSource"] = Value::String(format!("asr:{}", asr::asr_model_label()));
                 return content;
             }
             Ok(_) => {
