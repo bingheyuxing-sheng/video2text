@@ -39,6 +39,8 @@ const state = {
   collection: null,
   collectionMessages: [],
   health: null,
+  series: null,
+  picker: null,
   creating: false,
   selecting: false,
   selected: new Set(),
@@ -235,6 +237,12 @@ function bvidOf(url, videoId) {
   return /^BV[0-9A-Za-z]{10}$/.test(videoId || "") ? videoId : "";
 }
 
+function pageFrom(url) {
+  const matched = String(url || "").match(/[?&]p=(\d+)/);
+  const page = matched ? Number(matched[1]) : 1;
+  return page > 0 ? page : 1;
+}
+
 function isDouyin() {
   const platform = state.content?.platform || "";
   if (platform === "douyin") return true;
@@ -401,20 +409,25 @@ function paintLoad() {
   if (label) label.textContent = state.pct == null ? msg : `${msg} ${Math.round(state.pct)}%`;
 }
 
+function appendPlain(text, parent) {
+  const source = String(text || "").replace(/\*\*/g, "");
+  if (source) parent.append(source);
+}
+
 function textWithTimes(text, parent) {
   const re = /\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]/g;
   let last = 0;
   let match;
   const source = String(text || "");
   while ((match = re.exec(source))) {
-    if (match.index > last) parent.append(source.slice(last, match.index));
+    if (match.index > last) appendPlain(source.slice(last, match.index), parent);
     const sec = match[3] != null
       ? Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3])
       : Number(match[1]) * 60 + Number(match[2]);
     parent.append(h("button", { type: "button", class: "ts", "data-act": "seek", "data-t": sec, text: match[0] }));
     last = match.index + match[0].length;
   }
-  if (last < source.length) parent.append(source.slice(last));
+  if (last < source.length) appendPlain(source.slice(last), parent);
 }
 
 function renderMarkdown(markdown, root) {
@@ -568,17 +581,56 @@ function resetVideo() {
   state.pct = null;
   state.error = "";
   state.time = 0;
+  state.series = null;
   state.statusText = "正在解析视频…";
   state.statusKind = "run";
 }
 
 let paintingSide = false;
+const PANE_KEY = "video2text.panes";
+
+function loadPanes() {
+  const saved = loadJson(PANE_KEY, {});
+  return { side: !!saved.side, doc: !!saved.doc };
+}
+
+function savePanes(panes) {
+  localStorage.setItem(PANE_KEY, JSON.stringify(panes));
+}
+
+function paneToggle(kind, collapsed) {
+  const button = h("button", {
+    type: "button",
+    class: `pane-toggle ${kind}-toggle`,
+    "data-act": kind === "side" ? "toggle-side" : "toggle-doc",
+  });
+  button.textContent = collapsed ? "复原" : (kind === "side" ? "‹" : "›");
+  button.title = collapsed ? (kind === "side" ? "复原侧栏" : "复原文稿") : (kind === "side" ? "收起侧栏" : "收起文稿");
+  button.setAttribute("aria-label", button.title);
+  button.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  return button;
+}
+
+function applyPanes() {
+  const panes = loadPanes();
+  const app = $("app");
+  if (app) app.classList.toggle("side-off", panes.side);
+  document.querySelector(".workspace")?.classList.toggle("doc-off", panes.doc);
+  document.querySelectorAll(".side-toggle").forEach((button) => {
+    button.replaceWith(paneToggle("side", panes.side));
+  });
+  document.querySelectorAll(".doc-toggle").forEach((button) => {
+    button.replaceWith(paneToggle("doc", panes.doc));
+  });
+}
 
 function paintSide() {
   paintingSide = true;
   const history = loadHistory();
+  const panes = loadPanes();
   const side = h("aside", { class: "side" });
   side.append(
+    paneToggle("side", panes.side),
     h("div", { class: "brand" }, h("div", { class: "logo", text: "文" }), "视频转文字"),
     h("button", { class: "nav-btn", type: "button", "data-act": "home", text: "新总结" }),
   );
@@ -693,6 +745,14 @@ function paintSide() {
   } else {
     side.querySelector("form input")?.focus();
   }
+  applyPanes();
+  bindScrollShadow(side.querySelector(".side-scroll"));
+}
+
+function rise(node, delay) {
+  node.classList.add("rise");
+  if (delay) node.style.animationDelay = delay;
+  return node;
 }
 
 function paintHome() {
@@ -700,33 +760,46 @@ function paintHome() {
   state.collection = null;
   const main = h("main", { id: "main" });
   const form = h("form", { class: "composer", id: "url-form" },
-    h("input", { id: "url-input", placeholder: "粘贴哔哩哔哩 / 抖音链接、BV 号或整段分享文案", value: state.url || "" }),
+    h("textarea", { id: "url-input", rows: "1", placeholder: "粘贴链接或一次粘贴多条。哔哩哔哩多分集会列出全部选集" }),
     h("button", { class: "primary", type: "submit", text: "提取文字" }));
+  const pills = h("div", { class: "pills" },
+    h("span", { class: "pill-lite", text: "全文总结" }),
+    h("span", { class: "pill-lite", text: "原文翻译" }),
+    h("span", { class: "pill-lite", text: "高光笔记" }),
+    h("span", { class: "pill-lite", text: "字幕脚本" }),
+    h("span", { class: "pill-lite", text: "画面分析" }));
   main.append(h("section", { class: "home" }, h("div", { class: "hero" },
-    h("h1", null, "视频链接，", h("em", { text: "逐句成文。" })),
-    h("p", { class: "lead", text: "粘贴链接，得到全文总结、章节、字幕脚本、翻译、高光笔记和画面。" }),
-    form,
-    h("div", { class: "checks" },
+    rise(h("h1", null, "视频链接，", h("em", { text: "逐句成文。" })), "0.02s"),
+    rise(h("p", { class: "lead", text: "粘贴链接，得到全文总结、章节、字幕脚本、翻译、高光笔记和画面。多分集可以整份提取或下载。" }), "0.08s"),
+    rise(form, "0.14s"),
+    rise(h("div", { class: "checks" },
       h("label", null, h("input", { type: "checkbox", id: "ignore-cache", checked: state.ignoreCache ? "checked" : null }), "忽略缓存"),
-      h("span", { text: "字幕优先，没有字幕时本地转写" })),
-    h("div", { class: "pills" },
-      h("span", { class: "pill-lite", text: "全文总结" }),
-      h("span", { class: "pill-lite", text: "原文翻译" }),
-      h("span", { class: "pill-lite", text: "高光笔记" }),
-      h("span", { class: "pill-lite", text: "字幕脚本" }),
-      h("span", { class: "pill-lite", text: "画面分析" })))));
+      h("span", { text: "字幕优先，没有字幕时本地转写" })), "0.2s"),
+    rise(pills, "0.26s"))));
   $("app").querySelector("#main")?.replaceWith(main) || $("app").append(main);
+  const input = form.querySelector("#url-input");
+  if (input) input.value = state.url || "";
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     state.ignoreCache = $("ignore-cache").checked;
     localStorage.setItem(CACHE_KEY, state.ignoreCache ? "1" : "0");
-    openUrl($("url-input").value, { refresh: state.ignoreCache });
+    submitComposer($("url-input").value);
+  });
+  input?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      form.requestSubmit();
+    }
+  });
+  input?.addEventListener("input", () => {
+    input.style.height = "auto";
+    input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
   });
 }
 
 function mountVideo() {
   const main = h("main", { id: "main", class: "workspace" });
-  const stage = h("section", { class: "stage" });
+  const stage = rise(h("section", { class: "stage" }), "0.04s");
   stage.append(
     h("div", { class: "player", id: "player" },
       h("iframe", { id: "player-frame", allow: "autoplay; fullscreen", allowfullscreen: "true", referrerpolicy: "no-referrer" }),
@@ -739,10 +812,11 @@ function mountVideo() {
       h("form", { class: "chat-form", id: "chat-form" },
         h("textarea", { id: "chat-input", rows: "1", placeholder: "嗨！请问你想知道点什么？" }),
         h("button", { class: "send", type: "submit", title: "发送", text: "↑" }))));
-  const doc = h("section", { class: "doc" },
+  const doc = rise(h("section", { class: "doc" },
+    paneToggle("doc", loadPanes().doc),
     h("div", { class: "tabs", id: "tabs" }),
     h("div", { id: "tools" }),
-    h("div", { class: "doc-body", id: "doc-body" }));
+    h("div", { class: "doc-body", id: "doc-body" })), "0.1s");
   main.append(stage, doc);
   $("app").querySelector("#main")?.replaceWith(main) || $("app").append(main);
   $("chat-form").addEventListener("submit", (event) => {
@@ -762,6 +836,10 @@ function mountVideo() {
   paintTabs();
   paintTools();
   paintDoc();
+  applyPanes();
+  bindScrollShadow($("doc-body"));
+  bindScrollShadow($("chat-log"));
+  moveTabIndicator();
 }
 
 function paintMeta() {
@@ -782,7 +860,14 @@ function paintMeta() {
     content.videoId || "",
   ].filter(Boolean);
   if (bits.length) row.append(h("span", { text: bits.join(" · ") }));
+  const seriesCount = seriesCountFor(state.url);
+  if (seriesCount > 1) {
+    row.append(h("button", { type: "button", class: "text-btn", "data-act": "open-series", text: `选集 ${seriesCount}` }));
+  }
   meta.append(row);
+  if (content.seriesTitle && content.seriesTitle !== content.title) {
+    meta.append(h("p", { class: "hint", text: content.seriesTitle }));
+  }
   const tags = tagsFrom(displaySummary());
   if (tags.length) {
     const wrap = h("div", { class: "tags" });
@@ -881,7 +966,10 @@ const TABS = [
 function paintTabs() {
   const bar = $("tabs");
   if (!bar) return;
-  bar.replaceChildren(...TABS.map(([id, label]) => {
+  let indicator = bar.querySelector(".tab-indicator");
+  const animate = !!(indicator && indicator.style.width);
+  if (!indicator) indicator = h("span", { class: "tab-indicator", "aria-hidden": "true" });
+  bar.replaceChildren(indicator, ...TABS.map(([id, label]) => {
     const count = id === "highlights" ? ` (${state.highlights?.highlights?.length || 0})` : "";
     return h("button", {
       type: "button",
@@ -891,6 +979,54 @@ function paintTabs() {
       text: label + count,
     });
   }));
+  moveTabIndicator(animate);
+}
+
+function moveTabIndicator(animate) {
+  const bar = $("tabs");
+  const indicator = bar?.querySelector(".tab-indicator");
+  const active = bar?.querySelector(".tab.on");
+  if (!indicator || !active) return;
+  placeIndicator(active, animate);
+}
+
+function placeIndicator(tab, animate) {
+  const bar = $("tabs");
+  const indicator = bar?.querySelector(".tab-indicator");
+  if (!indicator || !tab) return;
+  if (!animate) indicator.style.transition = "none";
+  indicator.style.width = `${tab.offsetWidth}px`;
+  indicator.style.height = `${tab.offsetHeight}px`;
+  indicator.style.transform = `translate(${tab.offsetLeft}px, ${tab.offsetTop}px)`;
+  if (!animate) {
+    indicator.getBoundingClientRect();
+    indicator.style.transition = "";
+  }
+}
+
+function bindScrollShadow(el) {
+  if (!el || el.dataset.shadow) return;
+  el.dataset.shadow = "1";
+  const update = () => el.classList.toggle("is-scrolled", el.scrollTop > 2);
+  el.addEventListener("scroll", update, { passive: true });
+  update();
+}
+
+function spawnRipple(event) {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const button = event.target.closest("button");
+  if (!button || button.disabled) return;
+  const rect = button.getBoundingClientRect();
+  const size = Math.max(rect.width, rect.height);
+  const ripple = document.createElement("span");
+  const light = button.matches(".primary, .nav-btn, .send, .tab.on, .tab.hot, .side-label .text-btn");
+  ripple.className = light ? "ripple ripple-light" : "ripple";
+  ripple.style.width = `${size}px`;
+  ripple.style.height = `${size}px`;
+  ripple.style.left = `${event.clientX - rect.left - size / 2}px`;
+  ripple.style.top = `${event.clientY - rect.top - size / 2}px`;
+  button.appendChild(ripple);
+  ripple.addEventListener("animationend", () => ripple.remove());
 }
 
 function tool(act, label, extra) {
@@ -1185,6 +1321,28 @@ function seek(time) {
   }
 }
 
+function enterVideo() {
+  const reveal = () => {
+    mountVideo();
+    paintSide();
+  };
+  const home = document.querySelector("#main");
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!home?.querySelector(".home") || reduce) {
+    reveal();
+    return;
+  }
+  let done = false;
+  const go = () => {
+    if (done) return;
+    done = true;
+    reveal();
+  };
+  home.classList.add("view-leave");
+  home.addEventListener("animationend", go, { once: true });
+  window.setTimeout(go, 600);
+}
+
 async function openUrl(raw, options = {}) {
   const url = normalizeInput(raw);
   if (!url) {
@@ -1200,8 +1358,8 @@ async function openUrl(raw, options = {}) {
   state.summaryEdit = localStorage.getItem(editStorageKey(url));
   state.messages = loadJsonSession(`video2text.chat.${url}`);
   if (options.push !== false) setUrlParam(url);
-  mountVideo();
-  paintSide();
+  enterVideo();
+  loadSeries(url, token);
   try {
     await sse("/api/v1/videos/transcript", withAi({ url, refresh: !!(options.refresh || state.ignoreCache) }), (event, data) => {
       if (token !== state.token) return;
@@ -1555,7 +1713,7 @@ function downloadText(filename, text, type) {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
-function startFileDownload(kind) {
+function startFileDownload(kind, fileUrl) {
   let frame = $("download-frame");
   if (!frame) {
     frame = h("iframe", { id: "download-frame", name: "download-frame" });
@@ -1580,7 +1738,7 @@ function startFileDownload(kind) {
   const form = h("form", { method: "POST", action: "/api/v1/videos/file", target: "download-frame" });
   form.style.display = "none";
   const url = h("input", { type: "hidden", name: "url" });
-  url.value = state.url;
+  url.value = fileUrl || state.url;
   const kindInput = h("input", { type: "hidden", name: "kind" });
   kindInput.value = kind;
   form.append(url, kindInput);
@@ -1665,6 +1823,11 @@ function openModal(node) {
 }
 
 function closeModal() {
+  if (state.picker?.running) {
+    jobs.batch?.abort();
+    state.picker.running = false;
+  }
+  state.picker = null;
   const modal = $("modal");
   modal.hidden = true;
   modal.replaceChildren();
@@ -2014,8 +2177,6 @@ function openDocMenu(anchor) {
   const items = [
     ["download-video", "下载视频"],
     ["export", "导出"],
-    ["share", "分享"],
-    ["edit-summary", state.editing ? "完成编辑" : "编辑"],
     ["mind", "思维导图"],
     ["regenerate", "重新总结"],
   ];
@@ -2045,7 +2206,272 @@ function openExportMenu(anchor) {
   togglePop(anchor, menu);
 }
 
+function seriesCountFor(url) {
+  const episodes = state.series?.episodes || [];
+  const fromContent = Number(state.content?.pageCount) || 0;
+  if (episodes.length < 2) return fromContent;
+  const bvid = bvidOf(url, state.content?.videoId);
+  if (!bvid) return episodes.length;
+  const sameVideo = state.series?.bvid === bvid || episodes.some((ep) => ep.bvid === bvid || bvidOf(ep.url) === bvid);
+  return sameVideo ? episodes.length : fromContent;
+}
+
+function sameEpisode(episode, url) {
+  if (!episode || !url) return false;
+  if (episode.url === url) return true;
+  return bvidOf(episode.url) && bvidOf(episode.url) === bvidOf(url) && pageFrom(episode.url) === pageFrom(url);
+}
+
+async function loadSeries(url, token) {
+  if (!/bilibili\.com|b23\.tv/i.test(url) && !/BV[0-9A-Za-z]{10}/.test(url)) return;
+  try {
+    const data = await api("/api/v1/videos/episodes", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    });
+    if (token !== state.token) return;
+    if (!data?.episodes || data.episodes.length < 2) return;
+    state.series = data;
+    paintMeta();
+  } catch { /* 单集或暂时拉不到选集时，当前视频照常打开 */ }
+}
+
+async function submitComposer(raw) {
+  const text = String(raw || "").trim();
+  if (!text) {
+    toast("请输入视频链接");
+    return;
+  }
+  const button = document.querySelector("#url-form button");
+  if (button) button.disabled = true;
+  try {
+    const data = await api("/api/v1/videos/resolve", {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    });
+    const urls = data.urls || [];
+    const episodes = data.series?.episodes || [];
+    if (episodes.length > 1) {
+      state.series = data.series;
+      openSeriesPicker(data.series, urls[0] || "");
+      return;
+    }
+    if (urls.length > 1) {
+      openSeriesPicker({
+        title: "多个视频",
+        author: "",
+        episodes: urls.map((url, index) => ({
+          page: index + 1,
+          title: url.replace(/^https?:\/\//, ""),
+          url,
+          duration: 0,
+        })),
+      }, "");
+      return;
+    }
+    if (urls.length === 1) {
+      openUrl(urls[0], { refresh: state.ignoreCache });
+      return;
+    }
+    toast("没有识别到视频链接");
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    const again = document.querySelector("#url-form button");
+    if (again) again.disabled = false;
+  }
+}
+
+function selectedEpisodeUrls() {
+  const episodes = state.picker?.series?.episodes || [];
+  return episodes.filter((ep) => state.picker.checked.has(ep.url)).map((ep) => ep.url);
+}
+
+function updateSeriesCount() {
+  const node = $("series-count");
+  if (!node || !state.picker) return;
+  const episodes = state.picker.series.episodes || [];
+  const selected = episodes.filter((ep) => state.picker.checked.has(ep.url));
+  const seconds = selected.reduce((sum, ep) => sum + (Number(ep.duration) || 0), 0);
+  node.textContent = `已选 ${selected.length} / ${episodes.length}${seconds ? ` · ${fmt(seconds)}` : ""}`;
+}
+
+function setEpStatus(index, text, kind) {
+  const meta = document.querySelector(`.series-row[data-i="${index}"] .ep-meta`);
+  if (!meta) return;
+  const dur = Number(meta.dataset.dur) || 0;
+  meta.textContent = dur ? `${fmt(dur)} · ${text}` : text;
+  meta.classList.remove("ok", "err", "run");
+  if (kind) meta.classList.add(kind);
+}
+
+function setSeriesProgress(pct, message) {
+  const wrap = $("series-load");
+  if (wrap) wrap.hidden = false;
+  const bar = $("series-bar");
+  if (bar) bar.style.width = `${Math.max(0, Math.min(100, Number(pct) || 0))}%`;
+  const label = $("series-status");
+  if (label) label.textContent = message || "";
+}
+
+function paintSeriesRunning() {
+  const running = !!state.picker?.running;
+  for (const id of ["series-extract", "series-all", "series-none"]) {
+    const node = $(id);
+    if (node) node.disabled = running;
+  }
+  const stop = $("series-stop");
+  if (stop) stop.hidden = !running;
+  document.querySelectorAll(".series-list button, .series-list .ep-check").forEach((el) => {
+    el.disabled = running;
+  });
+}
+
+function triggerBrowserDownload(url, filename) {
+  const link = h("a", { href: url, download: filename || "" });
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+function openSeriesPicker(series, sourceUrl) {
+  const episodes = Array.isArray(series?.episodes) ? series.episodes : [];
+  if (episodes.length < 2) {
+    const only = episodes[0]?.url;
+    if (only) openUrl(only, { refresh: state.ignoreCache });
+    else toast("没有可处理的视频");
+    return;
+  }
+  if (series?.bvid) state.series = series;
+  state.picker = {
+    series,
+    sourceUrl: sourceUrl || "",
+    checked: new Set(episodes.map((ep) => ep.url)),
+    running: false,
+  };
+  const list = h("div", { class: "series-list", id: "series-list" });
+  let section = "";
+  episodes.forEach((ep, index) => {
+    if (ep.section && ep.section !== section) {
+      section = ep.section;
+      list.append(h("div", { class: "series-section", text: ep.section }));
+    }
+    const row = h("div", {
+      class: sameEpisode(ep, sourceUrl) ? "series-row on" : "series-row",
+      "data-i": String(index),
+    });
+    const box = h("input", {
+      type: "checkbox",
+      class: "ep-check",
+      id: `ep-${index}`,
+      "data-url": ep.url,
+      checked: true,
+    });
+    const meta = h("span", {
+      class: "ep-meta",
+      "data-dur": String(ep.duration || 0),
+      text: ep.duration ? fmt(ep.duration) : "",
+    });
+    row.append(
+      box,
+      h("label", { class: "ep-label", for: `ep-${index}` },
+        h("span", { class: "ep-title", text: ep.title || ep.url }),
+        meta),
+      h("div", { class: "ep-actions" },
+        h("button", { type: "button", class: "text-btn", "data-act": "series-open", "data-url": ep.url, text: "打开" })),
+    );
+    list.append(row);
+  });
+  const total = episodes.reduce((sum, ep) => sum + (Number(ep.duration) || 0), 0);
+  const dialog = h("div", { class: "dialog series-dialog" },
+    h("div", { class: "series-head" },
+      h("div", { class: "dialog-head" },
+        h("h3", { text: series.title || "选集" }),
+        h("button", { class: "icon-btn", type: "button", "data-act": "close-modal", text: "×" })),
+      h("p", { class: "muted", text: `${episodes.length} 集${total ? ` · ${fmt(total)}` : ""}。勾选后可以一次提取这些视频的文字。` }),
+      h("div", { class: "series-tools" },
+        h("button", { type: "button", id: "series-all", "data-act": "series-all", text: "全选" }),
+        h("button", { type: "button", id: "series-none", "data-act": "series-none", text: "全不选" }),
+        h("span", { id: "series-count" }))),
+    list,
+    h("div", { class: "series-foot" },
+      h("div", { class: "series-progress" },
+        h("div", { id: "series-load", class: "progress", hidden: "hidden" }, h("span", { id: "series-bar" })),
+        h("p", { id: "series-status", class: "hint" })),
+      h("div", { class: "series-actions" },
+        h("button", { type: "button", id: "series-stop", class: "ghost", "data-act": "series-stop", hidden: "hidden", text: "停止" }),
+        h("button", { type: "button", id: "series-extract", class: "primary", "data-act": "series-extract", text: "提取所选文字" }))));
+  openModal(dialog);
+  updateSeriesCount();
+  list.querySelector(".series-row.on")?.scrollIntoView({ block: "center" });
+}
+
+async function runSeriesJob(mode) {
+  const urls = selectedEpisodeUrls();
+  if (!state.picker) return;
+  if (!urls.length) {
+    toast("请先勾选要处理的分集");
+    return;
+  }
+  if (urls.length > 200) {
+    toast("一次最多处理 200 集");
+    return;
+  }
+  if (urls.length === 1 && mode === "extract") {
+    const url = urls[0];
+    closeModal();
+    openUrl(url, { refresh: state.ignoreCache });
+    return;
+  }
+  state.picker.running = true;
+  paintSeriesRunning();
+  setSeriesProgress(0, "开始提取…");
+  const signal = job("batch");
+  try {
+    {
+      await sse("/api/v1/videos/transcripts", { urls, refresh: !!state.ignoreCache }, (event, data) => {
+        if (event === "progress") {
+          setSeriesProgress(data.pct, data.message || "");
+          if (Number.isInteger(data.index)) setEpStatus(data.index, data.detail || "提取中", "run");
+        } else if (event === "item") {
+          if (data.status === "done") {
+            setEpStatus(data.index, data.count ? `已提取 · ${data.count} 句` : "已提取", "ok");
+            remember({
+              url: data.url,
+              title: data.title,
+              author: data.author,
+              cover: data.cover,
+              duration: data.duration,
+            });
+          } else {
+            setEpStatus(data.index, data.message || "失败", "err");
+          }
+        }
+      }, signal);
+      toast("提取完成，点某一集的「打开」查看");
+    }
+  } catch (error) {
+    if (error.name === "AbortError") toast("已停止");
+    else toast(error.message);
+  } finally {
+    if (state.picker) state.picker.running = false;
+    paintSeriesRunning();
+  }
+}
+
 const actions = {
+  "toggle-side"() {
+    const panes = loadPanes();
+    panes.side = !panes.side;
+    savePanes(panes);
+    applyPanes();
+  },
+  "toggle-doc"() {
+    const panes = loadPanes();
+    panes.doc = !panes.doc;
+    savePanes(panes);
+    applyPanes();
+  },
   home() {
     abortAll();
     state.token += 1;
@@ -2078,6 +2504,45 @@ const actions = {
   },
   "download-video"() { downloadMedia("video"); },
   "download-audio"() { downloadMedia("audio"); },
+  "open-series"() {
+    if (state.series?.episodes?.length > 1) {
+      openSeriesPicker(state.series, state.url);
+      return;
+    }
+    return api("/api/v1/videos/episodes", {
+      method: "POST",
+      body: JSON.stringify({ url: state.url }),
+    }).then((data) => {
+      if (!data?.episodes || data.episodes.length < 2) {
+        toast("这个视频没有分集");
+        return;
+      }
+      state.series = data;
+      openSeriesPicker(data, state.url);
+    });
+  },
+  "series-all"() {
+    if (!state.picker || state.picker.running) return;
+    const episodes = state.picker.series.episodes || [];
+    state.picker.checked = new Set(episodes.map((ep) => ep.url));
+    document.querySelectorAll(".ep-check").forEach((box) => { box.checked = true; });
+    updateSeriesCount();
+  },
+  "series-none"() {
+    if (!state.picker || state.picker.running) return;
+    state.picker.checked = new Set();
+    document.querySelectorAll(".ep-check").forEach((box) => { box.checked = false; });
+    updateSeriesCount();
+  },
+  "series-extract"() { return runSeriesJob("extract"); },
+  "series-stop"() { jobs.batch?.abort(); },
+  "series-open"(node) {
+    if (state.picker?.running) return;
+    const url = node.dataset.url;
+    if (!url) return;
+    closeModal();
+    openUrl(url, { refresh: state.ignoreCache });
+  },
   article() { runArticle(); },
   "edit-summary"() {
     if (!displaySummary() && !state.summary) {
@@ -2237,6 +2702,10 @@ const actions = {
   },
 };
 
+document.body.addEventListener("pointerdown", spawnRipple);
+
+window.addEventListener("resize", () => moveTabIndicator());
+
 document.body.addEventListener("click", (event) => {
   if (event.target.id === "modal") {
     closeModal();
@@ -2257,6 +2726,14 @@ document.body.addEventListener("click", (event) => {
   } catch (error) {
     toast(error.message);
   }
+});
+
+document.body.addEventListener("change", (event) => {
+  const box = event.target.closest?.(".ep-check");
+  if (!box || !state.picker || state.picker.running) return;
+  if (box.checked) state.picker.checked.add(box.dataset.url);
+  else state.picker.checked.delete(box.dataset.url);
+  updateSeriesCount();
 });
 
 document.body.addEventListener("input", (event) => {

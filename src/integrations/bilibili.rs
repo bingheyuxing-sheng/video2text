@@ -242,18 +242,36 @@ pub async fn bili_native(http: &reqwest::Client, url: &str) -> AppResult<Value> 
         }
     };
 
-    let url_out = match data.get("bvid").and_then(Value::as_str) {
-        Some(b) if !b.is_empty() => format!("https://www.bilibili.com/video/{b}"),
-        _ => url.to_string(),
+    let target = page_target(&data, url);
+    let series_title = text_of(data.get("title"));
+    let url_out = if !target.url.is_empty() {
+        target.url
+    } else if let Some(b) = data.get("bvid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        crate::urlnorm::bili_canonical(b, 1)
+    } else {
+        url.to_string()
+    };
+    let title = if !target.title.is_empty() {
+        target.title
+    } else {
+        series_title.clone()
+    };
+    let duration = if target.duration > 0 {
+        target.duration
+    } else {
+        data.get("duration").and_then(Value::as_i64).unwrap_or_default()
     };
     Ok(json!({
         "url": url_out,
         "platform": "bilibili",
         "videoId": data.get("bvid").and_then(Value::as_str).unwrap_or(""),
-        "title": data.get("title").and_then(Value::as_str).unwrap_or(""),
+        "title": title,
+        "seriesTitle": if target.series.is_empty() { series_title } else { target.series },
+        "page": target.page,
+        "pageCount": target.page_count,
         "cover": data.get("pic").and_then(Value::as_str).unwrap_or(""),
         "author": data.get("owner").and_then(|o| o.get("name")).and_then(Value::as_str).unwrap_or(""),
-        "duration": data.get("duration").and_then(Value::as_i64).unwrap_or_default(),
+        "duration": duration,
         "publishedDate": data.get("pubdate").map(|v| v.to_string()).unwrap_or_default(),
         "description": data.get("desc").and_then(Value::as_str).unwrap_or(""),
         "chapters": chapters,
@@ -447,6 +465,288 @@ fn pick_speech_audio(audios: &[Value]) -> Option<&Value> {
     })
 }
 
+/// 当前这一集在整部视频里的位置，供下载文件名和缓存地址使用。
+#[derive(Clone, Debug)]
+pub struct PageTarget {
+    pub page: i64,
+    pub page_count: usize,
+    pub title: String,
+    pub series: String,
+    pub duration: i64,
+    pub url: String,
+}
+
+struct EpisodeRow {
+    page: i64,
+    cid: i64,
+    title: String,
+    duration: i64,
+    bvid: String,
+    url: String,
+    section: String,
+}
+
+fn text_of(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn i64_of(value: Option<&Value>) -> i64 {
+    value.and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// 这一条视频自己的分 P。右侧「视频选集」在单 BV 多 P 时就是这份列表。
+fn rows_from_pages(data: &Value) -> Vec<EpisodeRow> {
+    let bvid = text_of(data.get("bvid"));
+    let Some(pages) = data.get("pages").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if bvid.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    for (index, page) in pages.iter().enumerate() {
+        let number = i64_of(page.get("page")).max(0);
+        let number = if number == 0 { index as i64 + 1 } else { number };
+        let part = text_of(page.get("part"));
+        let title = if part.is_empty() {
+            format!("第{number}集")
+        } else {
+            part
+        };
+        rows.push(EpisodeRow {
+            page: number,
+            cid: i64_of(page.get("cid")),
+            title,
+            duration: i64_of(page.get("duration")),
+            bvid: bvid.clone(),
+            url: crate::urlnorm::bili_canonical(&bvid, number),
+            section: String::new(),
+        });
+    }
+    rows.sort_by_key(|row| row.page);
+    rows
+}
+
+fn episode_page_number(episode: &Value) -> i64 {
+    match episode.get("page") {
+        Some(Value::Object(page)) => i64_of(page.get("page")).max(1),
+        Some(Value::Number(number)) => number.as_i64().unwrap_or(1).max(1),
+        _ => 1,
+    }
+}
+
+/// 合集（ugc_season）。有的选集不是分 P，而是多条独立视频。
+fn rows_from_season(data: &Value) -> Vec<EpisodeRow> {
+    let Some(sections) = data
+        .get("ugc_season")
+        .and_then(|season| season.get("sections"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for section in sections {
+        let section_title = text_of(section.get("title"));
+        let Some(episodes) = section.get("episodes").and_then(Value::as_array) else {
+            continue;
+        };
+        for episode in episodes {
+            let bvid = text_of(episode.get("bvid"));
+            let bvid = if bvid.is_empty() {
+                text_of(episode.get("arc").and_then(|arc| arc.get("bvid")))
+            } else {
+                bvid
+            };
+            if bvid.is_empty() {
+                continue;
+            }
+            let number = episode_page_number(episode);
+            let part = episode
+                .get("page")
+                .and_then(|page| page.get("part"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mut title = text_of(episode.get("title"));
+            if title.is_empty() {
+                title = text_of(episode.get("arc").and_then(|arc| arc.get("title")));
+            }
+            if number > 1 && !part.is_empty() {
+                title = part;
+            }
+            if title.is_empty() {
+                title = format!("第{}集", rows.len() + 1);
+            }
+            let duration = episode
+                .get("page")
+                .and_then(|page| page.get("duration"))
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    episode
+                        .get("arc")
+                        .and_then(|arc| arc.get("duration"))
+                        .and_then(Value::as_i64)
+                })
+                .unwrap_or(0);
+            rows.push(EpisodeRow {
+                page: number,
+                cid: i64_of(episode.get("cid")),
+                title,
+                duration,
+                url: crate::urlnorm::bili_canonical(&bvid, number),
+                bvid,
+                section: section_title.clone(),
+            });
+        }
+    }
+    rows
+}
+
+fn row_from_root(data: &Value) -> Option<EpisodeRow> {
+    let bvid = text_of(data.get("bvid"));
+    if bvid.is_empty() {
+        return None;
+    }
+    let title = text_of(data.get("title"));
+    Some(EpisodeRow {
+        page: 1,
+        cid: i64_of(data.get("cid")),
+        title: if title.is_empty() { bvid.clone() } else { title },
+        duration: i64_of(data.get("duration")),
+        url: crate::urlnorm::bili_canonical(&bvid, 1),
+        bvid,
+        section: String::new(),
+    })
+}
+
+fn current_pages(data: &Value) -> Vec<EpisodeRow> {
+    let pages = rows_from_pages(data);
+    if !pages.is_empty() {
+        return pages;
+    }
+    row_from_root(data).into_iter().collect()
+}
+
+/// 解析「这一条链接对应哪一集」。只看当前 BV 的分 P，不跳到合集里的其他视频。
+pub fn page_target(data: &Value, url: &str) -> PageTarget {
+    let rows = current_pages(data);
+    let series = text_of(data.get("title"));
+    if rows.is_empty() {
+        return PageTarget {
+            page: crate::urlnorm::page_of(url),
+            page_count: 0,
+            title: series.clone(),
+            series,
+            duration: 0,
+            url: String::new(),
+        };
+    }
+    let want = crate::urlnorm::page_of(url);
+    let pick = rows
+        .iter()
+        .find(|row| row.page == want)
+        .unwrap_or(&rows[0]);
+    let count = rows.len();
+    let title = if count > 1 {
+        pick.title.clone()
+    } else if !series.is_empty() {
+        series.clone()
+    } else {
+        pick.title.clone()
+    };
+    PageTarget {
+        page: pick.page,
+        page_count: count,
+        title,
+        series,
+        duration: if pick.duration > 0 {
+            pick.duration
+        } else {
+            i64_of(data.get("duration"))
+        },
+        url: pick.url.clone(),
+    }
+}
+
+fn row_json(row: &EpisodeRow) -> Value {
+    json!({
+        "page": row.page,
+        "cid": row.cid,
+        "title": row.title,
+        "duration": row.duration,
+        "bvid": row.bvid,
+        "url": row.url,
+        "section": row.section,
+    })
+}
+
+/// 选集：分 P 与合集里更长的那一份，对应播放器右侧列表。
+pub fn series_payload(data: &Value) -> Value {
+    let pages = rows_from_pages(data);
+    let season = rows_from_season(data);
+    let from_season = season.len() > pages.len();
+    let rows = if from_season {
+        season
+    } else if !pages.is_empty() {
+        pages
+    } else {
+        row_from_root(data).into_iter().collect()
+    };
+    let series_title = text_of(data.get("title"));
+    let season_title = text_of(data.get("ugc_season").and_then(|season| season.get("title")));
+    let title = if from_season && !season_title.is_empty() {
+        season_title
+    } else {
+        series_title
+    };
+    let duration: i64 = rows.iter().map(|row| row.duration.max(0)).sum();
+    json!({
+        "bvid": text_of(data.get("bvid")),
+        "title": title,
+        "author": text_of(data.get("owner").and_then(|owner| owner.get("name"))),
+        "cover": text_of(data.get("pic")),
+        "duration": duration,
+        "episodes": rows.iter().map(row_json).collect::<Vec<_>>(),
+    })
+}
+
+async fn fetch_view(http: &reqwest::Client, bvid: &str) -> AppResult<Value> {
+    let mut req = http.get("https://api.bilibili.com/x/web-interface/view");
+    for (key, value) in bili_headers() {
+        req = req.header(key, value);
+    }
+    let view: Value = req
+        .query(&[("bvid", bvid)])
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await?
+        .json()
+        .await?;
+    if view.get("code").and_then(Value::as_i64) != Some(0) {
+        return Err(AppError::ExternalService(
+            view.get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("无法获取视频信息")
+                .to_string(),
+        ));
+    }
+    Ok(view.get("data").cloned().unwrap_or(Value::Null))
+}
+
+/// 拉取播放器右侧的选集。
+pub async fn list_episodes(http: &reqwest::Client, url: &str) -> AppResult<Value> {
+    let bvid = crate::urlnorm::bvid_of(url).ok_or_else(|| {
+        AppError::InvalidInput("无法识别 BV 号，请粘贴完整的哔哩哔哩视频链接".into())
+    })?;
+    let data = fetch_view(http, &bvid).await?;
+    Ok(series_payload(&data))
+}
+
 /// 取 view+playurl 结果，供音频下载与截图/下载模块复用。
 pub async fn playurl(http: &reqwest::Client, url: &str) -> AppResult<(Value, Value)> {
     let bvid = crate::urlnorm::bvid_of(url)
@@ -510,7 +810,7 @@ pub async fn playurl(http: &reqwest::Client, url: &str) -> AppResult<(Value, Val
 
 #[cfg(test)]
 mod tests {
-    use super::pick_speech_audio;
+    use super::{page_target, pick_speech_audio, series_payload};
     use serde_json::json;
 
     #[test]
@@ -522,5 +822,97 @@ mod tests {
         ];
         let pick = pick_speech_audio(&audios).unwrap();
         assert_eq!(pick.get("baseUrl").and_then(|v| v.as_str()), Some("lo"));
+    }
+
+    fn sample_view() -> serde_json::Value {
+        json!({
+            "bvid": "BV1gr4y1U7CY",
+            "title": "Docker实战教程",
+            "pic": "https://example.com/cover.jpg",
+            "duration": 1708,
+            "owner": { "name": "尚硅谷" },
+            "pages": [
+                { "page": 1, "cid": 11, "part": "01_教程简介", "duration": 495 },
+                { "page": 2, "cid": 22, "part": "02_docker为什么出现", "duration": 1123 },
+                { "page": 3, "cid": 33, "part": "03_docker理念简介", "duration": 90 }
+            ]
+        })
+    }
+
+    #[test]
+    fn series_lists_every_page_and_keeps_page_one_unpaged() {
+        let payload = series_payload(&sample_view());
+        let episodes = payload["episodes"].as_array().unwrap();
+        assert_eq!(episodes.len(), 3);
+        assert_eq!(payload["title"].as_str(), Some("Docker实战教程"));
+        assert_eq!(episodes[0]["title"].as_str(), Some("01_教程简介"));
+        assert_eq!(
+            episodes[0]["url"].as_str(),
+            Some("https://www.bilibili.com/video/BV1gr4y1U7CY")
+        );
+        assert_eq!(
+            episodes[1]["url"].as_str(),
+            Some("https://www.bilibili.com/video/BV1gr4y1U7CY?p=2")
+        );
+        assert_eq!(payload["duration"].as_i64(), Some(495 + 1123 + 90));
+    }
+
+    #[test]
+    fn page_target_uses_part_title_and_part_duration() {
+        let data = sample_view();
+        let first = page_target(&data, "https://www.bilibili.com/video/BV1gr4y1U7CY?spm_id_from=1");
+        assert_eq!(first.page, 1);
+        assert_eq!(first.page_count, 3);
+        assert_eq!(first.title, "01_教程简介");
+        assert_eq!(first.duration, 495);
+        assert_eq!(first.url, "https://www.bilibili.com/video/BV1gr4y1U7CY");
+
+        let second = page_target(&data, "https://www.bilibili.com/video/BV1gr4y1U7CY?p=2");
+        assert_eq!(second.title, "02_docker为什么出现");
+        assert_eq!(second.url, "https://www.bilibili.com/video/BV1gr4y1U7CY?p=2");
+    }
+
+    #[test]
+    fn season_wins_when_it_is_longer_than_pages() {
+        let data = json!({
+            "bvid": "BV1page",
+            "title": "单集标题",
+            "pic": "",
+            "owner": { "name": "作者" },
+            "pages": [{ "page": 1, "cid": 1, "part": "单集标题", "duration": 10 }],
+            "ugc_season": {
+                "title": "入门合集",
+                "sections": [{
+                    "title": "基础",
+                    "episodes": [
+                        {
+                            "bvid": "BV1aaaaaaaaa",
+                            "cid": 1,
+                            "title": "01 介绍",
+                            "page": { "page": 1, "part": "01 介绍", "duration": 60 }
+                        },
+                        {
+                            "bvid": "BV1bbbbbbbbb",
+                            "cid": 2,
+                            "title": "02 实践",
+                            "arc": { "duration": 80 },
+                            "page": { "page": 1, "part": "02 实践", "duration": 80 }
+                        }
+                    ]
+                }]
+            }
+        });
+        let payload = series_payload(&data);
+        assert_eq!(payload["title"].as_str(), Some("入门合集"));
+        let episodes = payload["episodes"].as_array().unwrap();
+        assert_eq!(episodes.len(), 2);
+        assert_eq!(episodes[0]["section"].as_str(), Some("基础"));
+        assert_eq!(
+            episodes[1]["url"].as_str(),
+            Some("https://www.bilibili.com/video/BV1bbbbbbbbb")
+        );
+        let current = page_target(&data, "https://www.bilibili.com/video/BV1page");
+        assert_eq!(current.page_count, 1);
+        assert_eq!(current.title, "单集标题");
     }
 }

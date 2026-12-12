@@ -123,9 +123,35 @@ pub fn normalize_url(raw: &str) -> String {
     String::new()
 }
 
+/// 分 P 序号。没有 `p`、或 `p=1` 时都视为第 1 集。
+pub fn page_of(url: &str) -> i64 {
+    let Some((_, query)) = url.split_once('?') else {
+        return 1;
+    };
+    let query = query.split('#').next().unwrap_or("");
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "p" && !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()) {
+            return value.parse::<i64>().unwrap_or(1).max(1);
+        }
+    }
+    1
+}
+
+/// B 站分集的稳定地址。第 1 集不带 `p`，与单集视频的缓存键一致。
+pub fn bili_canonical(bvid: &str, page: i64) -> String {
+    if page > 1 {
+        format!("https://www.bilibili.com/video/{bvid}?p={page}")
+    } else {
+        format!("https://www.bilibili.com/video/{bvid}")
+    }
+}
+
 /// 缓存键：B 站视频统一到「BV 号 + 分 P」，去掉分享跟踪参数，
 /// 避免同一视频因 `vd_source`、`spm_id_from` 等参数产生多份内容/总结缓存。
-/// 其他平台维持原 URL。
+/// `p=1` 与不带 `p` 视为同一集。其他平台维持原 URL。
 pub fn cache_key(url: &str) -> String {
     let lower = url.to_lowercase();
     if lower.contains("douyin.com") || lower.contains("iesdouyin.com") {
@@ -139,18 +165,55 @@ pub fn cache_key(url: &str) -> String {
     let Some(bvid) = bvid_of(url) else {
         return url.to_string();
     };
-    let page = url
-        .split_once('?')
-        .map(|(_, query)| query.split('#').next().unwrap_or(""))
-        .unwrap_or("")
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .find(|(k, v)| *k == "p" && !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
-        .map(|(_, v)| v.to_string());
-    match page {
-        Some(p) => format!("https://www.bilibili.com/video/{bvid}?p={p}"),
-        None => format!("https://www.bilibili.com/video/{bvid}"),
+    bili_canonical(&bvid, page_of(url))
+}
+
+/// 从一段粘贴文本里取出全部视频链接，按出现顺序去重。
+///
+/// B 站与抖音会收成稳定地址，因此同一视频的分享参数不会被当成两条。
+/// 已经出现在链接里的 BV 号不会再单独补一条第 1 集。
+pub fn normalize_urls(raw: &str) -> Vec<String> {
+    let text: String = raw.trim().nfkc().collect();
+    if text.is_empty() {
+        return Vec::new();
     }
+    let mut found: Vec<(usize, String)> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for matched in url_re().find_iter(&text) {
+        let cleaned = clean_url(matched.as_str());
+        if cleaned.is_empty() {
+            continue;
+        }
+        spans.push((matched.start(), matched.end()));
+        found.push((matched.start(), cleaned));
+    }
+    for matched in bvid_re().find_iter(&text) {
+        let start = matched.start();
+        let end = matched.end();
+        let inside_url = spans.iter().any(|(span_start, span_end)| start >= *span_start && end <= *span_end);
+        if inside_url {
+            continue;
+        }
+        found.push((
+            start,
+            format!("https://www.bilibili.com/video/{}", matched.as_str()),
+        ));
+    }
+    found.sort_by_key(|(pos, _)| *pos);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (_, url) in found {
+        let stored = if platform_of(&url) == "bilibili" || platform_of(&url) == "douyin" {
+            cache_key(&url)
+        } else {
+            url
+        };
+        if stored.is_empty() || !seen.insert(stored.clone()) {
+            continue;
+        }
+        out.push(stored);
+    }
+    out
 }
 
 /// 平台识别，对应 `source_api.platform_of`。
@@ -179,6 +242,49 @@ pub fn platform_of(url: &str) -> &'static str {
 /// 提取 BV 号，对应 `source_api.bvid_of`。
 pub fn bvid_of(url: &str) -> Option<String> {
     bvid_re().find(url).map(|m| m.as_str().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bili_canonical, cache_key, normalize_urls, page_of};
+
+    #[test]
+    fn page_one_collapses_to_the_bare_video() {
+        let bare = "https://www.bilibili.com/video/BV1gr4y1U7CY";
+        let tracked = "https://www.bilibili.com/video/BV1gr4y1U7CY/?spm_id_from=333.337.search-card.all.click&vd_source=7900d5aa6f9b36fd82d8f24205e17275";
+        assert_eq!(page_of(tracked), 1);
+        assert_eq!(cache_key(tracked), bare);
+        assert_eq!(cache_key("https://www.bilibili.com/video/BV1gr4y1U7CY?p=1"), bare);
+        assert_eq!(cache_key("https://www.bilibili.com/video/BV1gr4y1U7CY?p=2&vd_source=abc"), bili_canonical("BV1gr4y1U7CY", 2));
+        assert_eq!(cache_key("https://www.bilibili.com/video/BV1gr4y1U7CY?p=02"), bili_canonical("BV1gr4y1U7CY", 2));
+    }
+
+    #[test]
+    fn normalize_urls_keeps_every_distinct_video() {
+        let tracked = "（ https://www.bilibili.com/video/BV1gr4y1U7CY/?spm_id_from=333.337.search-card.all.click&vd_source=7900d5aa6f9b36fd82d8f24205e17275 ）";
+        assert_eq!(
+            normalize_urls(tracked),
+            vec!["https://www.bilibili.com/video/BV1gr4y1U7CY".to_string()]
+        );
+        let many = "https://www.bilibili.com/video/BV1gr4y1U7CY?p=2\nhttps://www.bilibili.com/video/BV1xx411c7mD\nBV1yy411c7mD";
+        assert_eq!(
+            normalize_urls(many),
+            vec![
+                "https://www.bilibili.com/video/BV1gr4y1U7CY?p=2".to_string(),
+                "https://www.bilibili.com/video/BV1xx411c7mD".to_string(),
+                "https://www.bilibili.com/video/BV1yy411c7mD".to_string(),
+            ]
+        );
+        let dup = "https://www.bilibili.com/video/BV1xx411c7mD?p=1 https://www.bilibili.com/video/BV1xx411c7mD";
+        assert_eq!(normalize_urls(dup).len(), 1);
+        assert_eq!(
+            normalize_urls("BV1gr4y1U7CY\nhttps://www.bilibili.com/video/BV1xx411c7mD"),
+            vec![
+                "https://www.bilibili.com/video/BV1gr4y1U7CY".to_string(),
+                "https://www.bilibili.com/video/BV1xx411c7mD".to_string(),
+            ]
+        );
+    }
 }
 
 /// 抖音 aweme / video id。
