@@ -18,7 +18,7 @@ pub async fn remote_whisper(
     cookie: &str,
     progress: Option<&UnboundedSender<Progress>>,
 ) -> AppResult<Vec<Value>> {
-    let tmp = tempfile::tempdir().map_err(|e| AppError::Internal(e.to_string()))?;
+    let tmp = crate::util::work_tempdir().map_err(|e| AppError::Internal(e.to_string()))?;
     let audio = ytdlp::fetch_audio(url, cookie, &tmp.path().to_string_lossy()).await?;
     if let Some(tx) = progress {
         let _ = tx.send((52, "正在上传音频到云端转写…".into(), None));
@@ -207,10 +207,7 @@ fn whisper_command(cli: &str) -> tokio::process::Command {
 /// 给界面看的模型名，例如 `large-v3-turbo-q5_0`。
 pub fn asr_model_label() -> String {
     find_ggml_model()
-        .and_then(|path| {
-            path.file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-        })
+        .and_then(|path| path.file_name().map(|s| s.to_string_lossy().into_owned()))
         .map(|name| {
             name.trim_start_matches("ggml-")
                 .trim_end_matches(".bin")
@@ -285,7 +282,7 @@ pub async fn whisper_cpp(
     })?;
     let model = find_ggml_model()
         .ok_or_else(|| AppError::ToolExecution("models/ 下缺少 ggml-*.bin 语音模型".into()))?;
-    let tmp = tempfile::tempdir().map_err(|e| AppError::Internal(e.to_string()))?;
+    let tmp = crate::util::work_tempdir().map_err(|e| AppError::Internal(e.to_string()))?;
     let tmp_path = tmp.path().to_string_lossy().into_owned();
 
     if let Some(tx) = progress {
@@ -307,16 +304,14 @@ pub async fn whisper_cpp(
         }
     } else if crate::urlnorm::platform_of(url) == "bilibili" {
         match bilibili::speech_audio_url(http, url).await {
-            Ok(stream_url) if !stream_url.is_empty() => {
-                ytdlp::url_to_wav(
-                    &stream_url,
-                    &wav,
-                    "https://www.bilibili.com",
-                    &bili_ffmpeg_headers(),
-                )
-                .await
-                .is_ok()
-            }
+            Ok(stream_url) if !stream_url.is_empty() => ytdlp::url_to_wav(
+                &stream_url,
+                &wav,
+                "https://www.bilibili.com",
+                &bili_ffmpeg_headers(),
+            )
+            .await
+            .is_ok(),
             _ => false,
         }
     } else {
@@ -450,7 +445,9 @@ pub async fn whisper_cpp(
             .map_err(|_| AppError::Timeout("语音识别超时".into()))?
             .map_err(|e| AppError::ToolExecution(format!("whisper-cli 异常退出: {e}")))?;
         if !status.success() {
-            return Err(AppError::ToolExecution("去掉静音过滤后语音识别仍然失败".into()));
+            return Err(AppError::ToolExecution(
+                "去掉静音过滤后语音识别仍然失败".into(),
+            ));
         }
         text = tokio::fs::read_to_string(&json_out).await?;
         data = serde_json::from_str(&text)
@@ -592,18 +589,6 @@ fn ensure_period(text: &str) -> String {
         trimmed.to_string()
     } else {
         format!("{trimmed}。")
-    }
-}
-
-fn subtitle_value(v: &Value) -> crate::domain::subtitle::Subtitle {
-    crate::domain::subtitle::Subtitle {
-        start: v.get("start").and_then(Value::as_f64).unwrap_or_default(),
-        end: v.get("end").and_then(Value::as_f64).unwrap_or_default(),
-        text: v
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
     }
 }
 

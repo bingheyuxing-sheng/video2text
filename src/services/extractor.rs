@@ -127,15 +127,11 @@ async fn extract_douyin(http: &reqwest::Client, url: &str, cookie: &str) -> AppR
     ))
 }
 
-async fn extract_bilibili(
-    http: &reqwest::Client,
-    url: &str,
-    cookie: &str,
-) -> AppResult<Value> {
+async fn extract_bilibili(http: &reqwest::Client, url: &str, cookie: &str) -> AppResult<Value> {
     // 官方接口和参考站同时请求。任一端已经带上标题和字幕就立刻返回，
     // 不再等另一端（参考站慢或超时时，这条路径会从几十秒变成一次 B 站往返）。
-    let native_fut = bilibili::bili_native(http, &url);
-    let page_no = crate::urlnorm::page_of(&url);
+    let native_fut = bilibili::bili_native(http, url);
+    let page_no = crate::urlnorm::page_of(url);
     let remote_fut = async {
         // 参考站缓存不区分分 P，第 2 集及以后不能拿第 1 集的字幕来充数。
         if page_no > 1 {
@@ -144,7 +140,7 @@ async fn extract_bilibili(
         if !settings().reuse_remote_cache {
             return Err(AppError::ExternalService("已关闭参考站缓存".into()));
         }
-        match tokio::time::timeout(Duration::from_secs(4), from_remote_cache(http, &url)).await {
+        match tokio::time::timeout(Duration::from_secs(4), from_remote_cache(http, url)).await {
             Ok(result) => result,
             Err(_) => Err(AppError::Timeout("参考站超时".into())),
         }
@@ -156,12 +152,12 @@ async fn extract_bilibili(
     loop {
         if let Some(Ok(content)) = native_done.as_ref() {
             if transcript_ready(content) {
-                return Ok(ensure_page_url(finish(content.clone(), &url), &url));
+                return Ok(ensure_page_url(finish(content.clone(), url), url));
             }
         }
         if let Some(Ok(content)) = remote_done.as_ref() {
             if transcript_ready(content) {
-                return Ok(ensure_page_url(finish(content.clone(), &url), &url));
+                return Ok(ensure_page_url(finish(content.clone(), url), url));
             }
         }
         if native_done.is_some() && remote_done.is_some() {
@@ -188,11 +184,11 @@ async fn extract_bilibili(
         }
         (Some(Ok(native)), _) => native.clone(),
         (_, Some(Ok(remote))) => remote.clone(),
-        _ => empty_content(&url, "bilibili"),
+        _ => empty_content(url, "bilibili"),
     };
 
     if subtitles_of(&content).is_empty() && !has_title(&content) {
-        if let Ok(fallback) = ytdlp::from_ytdlp(&url, &cookie).await {
+        if let Ok(fallback) = ytdlp::from_ytdlp(url, cookie).await {
             content["subtitles"] = fallback
                 .get("subtitles")
                 .cloned()
@@ -422,14 +418,16 @@ pub async fn transcribe_if_needed(
                     if let Some(tx) = progress {
                         let _ = tx.send((40, "音轨地址失效，正在重新抓取…".into(), None));
                     }
-                    whisper_result = asr::whisper_cpp(http, &url, &cookie, progress, &retry_url).await;
+                    whisper_result =
+                        asr::whisper_cpp(http, &url, &cookie, progress, &retry_url).await;
                 }
             }
         }
         match whisper_result {
             Ok(subs) if !subs.is_empty() => {
                 content["subtitles"] = Value::Array(subs);
-                content["subtitleSource"] = Value::String(format!("asr:{}", asr::asr_model_label()));
+                content["subtitleSource"] =
+                    Value::String(format!("asr:{}", asr::asr_model_label()));
                 return content;
             }
             Ok(_) => {
@@ -466,7 +464,8 @@ pub async fn transcribe_if_needed(
     }
     if asr_error.is_empty() {
         asr_error = if platform == "douyin" {
-            "没有拿到文字稿。抖音通常需配置 DOUYIN_COOKIE 后由 yt-dlp 拉取音轨，再本地或云端转写。".into()
+            "没有拿到文字稿。抖音通常需配置 DOUYIN_COOKIE 后由 yt-dlp 拉取音轨，再本地或云端转写。"
+                .into()
         } else {
             "没有拿到文字稿。配置 BILIBILI_COOKIE 后可以读取 B 站官方或 AI 字幕。".into()
         };

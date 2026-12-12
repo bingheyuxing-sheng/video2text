@@ -26,6 +26,7 @@ unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }
+zip = { version = "2", default-features = false }
 
 [profile.release]
 lto = "thin"

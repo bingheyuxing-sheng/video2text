@@ -246,7 +246,11 @@ pub async fn bili_native(http: &reqwest::Client, url: &str) -> AppResult<Value> 
     let series_title = text_of(data.get("title"));
     let url_out = if !target.url.is_empty() {
         target.url
-    } else if let Some(b) = data.get("bvid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    } else if let Some(b) = data
+        .get("bvid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         crate::urlnorm::bili_canonical(b, 1)
     } else {
         url.to_string()
@@ -259,7 +263,9 @@ pub async fn bili_native(http: &reqwest::Client, url: &str) -> AppResult<Value> 
     let duration = if target.duration > 0 {
         target.duration
     } else {
-        data.get("duration").and_then(Value::as_i64).unwrap_or_default()
+        data.get("duration")
+            .and_then(Value::as_i64)
+            .unwrap_or_default()
     };
     Ok(json!({
         "url": url_out,
@@ -510,7 +516,11 @@ fn rows_from_pages(data: &Value) -> Vec<EpisodeRow> {
     let mut rows = Vec::new();
     for (index, page) in pages.iter().enumerate() {
         let number = i64_of(page.get("page")).max(0);
-        let number = if number == 0 { index as i64 + 1 } else { number };
+        let number = if number == 0 {
+            index as i64 + 1
+        } else {
+            number
+        };
         let part = text_of(page.get("part"));
         let title = if part.is_empty() {
             format!("第{number}集")
@@ -616,7 +626,11 @@ fn row_from_root(data: &Value) -> Option<EpisodeRow> {
     Some(EpisodeRow {
         page: 1,
         cid: i64_of(data.get("cid")),
-        title: if title.is_empty() { bvid.clone() } else { title },
+        title: if title.is_empty() {
+            bvid.clone()
+        } else {
+            title
+        },
         duration: i64_of(data.get("duration")),
         url: crate::urlnorm::bili_canonical(&bvid, 1),
         bvid,
@@ -647,10 +661,7 @@ pub fn page_target(data: &Value, url: &str) -> PageTarget {
         };
     }
     let want = crate::urlnorm::page_of(url);
-    let pick = rows
-        .iter()
-        .find(|row| row.page == want)
-        .unwrap_or(&rows[0]);
+    let pick = rows.iter().find(|row| row.page == want).unwrap_or(&rows[0]);
     let count = rows.len();
     let title = if count > 1 {
         pick.title.clone()
@@ -698,7 +709,10 @@ pub fn series_payload(data: &Value) -> Value {
         row_from_root(data).into_iter().collect()
     };
     let series_title = text_of(data.get("title"));
-    let season_title = text_of(data.get("ugc_season").and_then(|season| season.get("title")));
+    let season_title = text_of(
+        data.get("ugc_season")
+            .and_then(|season| season.get("title")),
+    );
     let title = if from_season && !season_title.is_empty() {
         season_title
     } else {
@@ -860,7 +874,10 @@ mod tests {
     #[test]
     fn page_target_uses_part_title_and_part_duration() {
         let data = sample_view();
-        let first = page_target(&data, "https://www.bilibili.com/video/BV1gr4y1U7CY?spm_id_from=1");
+        let first = page_target(
+            &data,
+            "https://www.bilibili.com/video/BV1gr4y1U7CY?spm_id_from=1",
+        );
         assert_eq!(first.page, 1);
         assert_eq!(first.page_count, 3);
         assert_eq!(first.title, "01_教程简介");
@@ -869,7 +886,10 @@ mod tests {
 
         let second = page_target(&data, "https://www.bilibili.com/video/BV1gr4y1U7CY?p=2");
         assert_eq!(second.title, "02_docker为什么出现");
-        assert_eq!(second.url, "https://www.bilibili.com/video/BV1gr4y1U7CY?p=2");
+        assert_eq!(
+            second.url,
+            "https://www.bilibili.com/video/BV1gr4y1U7CY?p=2"
+        );
     }
 
     #[test]

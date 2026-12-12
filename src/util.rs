@@ -1,6 +1,8 @@
-//! 通用小工具：哈希、时间、随机 ID。
+//! 通用小工具：哈希、时间、随机 ID、临时目录。
 
 use md5::{Digest, Md5};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// 与 Python `hashlib.md5(x).hexdigest()` 一致。
 pub fn md5_hex(bytes: &[u8]) -> String {
@@ -29,6 +31,67 @@ pub fn now_ts() -> f64 {
 /// 生成合集 id：`uuid4().hex[:12]`。
 pub fn short_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
+/// 临时文件放这里。`/tmp` 只剩十几兆时，改到项目下的 `data/tmp`。
+///
+/// 只在首次调用时探测一次磁盘，避免每次调用都启动 `df`。
+/// 子进程通过 `TMPDIR` 环境变量显式指定目录，不修改进程级环境变量，
+/// 免得与其它线程读写环境变量产生竞争。
+pub fn scratch_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(pick_scratch_dir).clone()
+}
+
+fn pick_scratch_dir() -> PathBuf {
+    let fallback = std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("data/tmp");
+    let _ = std::fs::create_dir_all(&fallback);
+    let system = std::env::temp_dir();
+    // 一集音频加转写中间文件，十几兆的 /tmp 一定不够。
+    const NEED: u64 = 1024 * 1024 * 1024;
+    let system_usable = match available_bytes(&system) {
+        Some(free) => free >= NEED,
+        // 拿不到剩余空间（例如 macOS 的 df 没有 --output）时退回可写探测。
+        None => is_writable(&system),
+    };
+    if system_usable {
+        system
+    } else {
+        fallback
+    }
+}
+
+/// 在有空间的磁盘上建临时目录。
+pub fn work_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let dir = scratch_dir();
+    std::fs::create_dir_all(&dir)?;
+    tempfile::TempDir::new_in(dir)
+}
+
+fn is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".v2t-probe-{}", std::process::id()));
+    match std::fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn available_bytes(path: &Path) -> Option<u64> {
+    let path = path.to_str()?;
+    let output = std::process::Command::new("df")
+        .args(["-B1", "--output=avail", path])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines().nth(1)?.trim().parse().ok()
 }
 
 /// 判断可执行文件是否存在且可执行。

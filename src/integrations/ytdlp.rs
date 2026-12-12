@@ -11,10 +11,26 @@ use crate::domain::subtitle;
 use crate::error::{AppError, AppResult};
 use crate::integrations::UA;
 
+fn tool_error(raw: &str) -> String {
+    if raw.contains("No space left") || raw.contains("Errno 28") || raw.contains("ENOSPC") {
+        return "临时磁盘已满，音频没法保存。请重试这一集。".into();
+    }
+    raw.trim().chars().take(240).collect()
+}
+
+fn scratch_env(cmd: &mut Command, dir: &std::path::Path) {
+    cmd.env("TMPDIR", dir);
+    cmd.env("TEMP", dir);
+    cmd.env("TMP", dir);
+}
+
 /// 运行 yt-dlp 并收集 stdout（带超时与输出上限）。
 async fn run_ytdlp(args: &[String], timeout_secs: u64) -> AppResult<String> {
+    let scratch = crate::util::scratch_dir();
     let mut cmd = Command::new("yt-dlp");
-    cmd.args(args)
+    scratch_env(&mut cmd, &scratch);
+    cmd.args(["-P", &format!("temp:{}", scratch.display())])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -24,9 +40,7 @@ async fn run_ytdlp(args: &[String], timeout_secs: u64) -> AppResult<String> {
         .map_err(|e| AppError::ToolExecution(format!("无法运行 yt-dlp: {e}")))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::ToolExecution(
-            err.trim().chars().take(500).collect(),
-        ));
+        return Err(AppError::ToolExecution(tool_error(&err)));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -85,19 +99,22 @@ pub async fn extract_info(url: &str, cookie: &str) -> AppResult<Value> {
     let mut args = base_args(url);
     args.push("--skip-download".into());
     args.push("-J".into());
+    // cookie 文件含明文凭据，放在 TempDir 里，函数结束即删除。
+    let mut cookie_tmp: Option<tempfile::TempDir> = None;
     if !cookie.is_empty() {
-        let tmp = std::env::temp_dir().join(format!("v2t_ytdlp_{}", crate::util::short_id()));
-        tokio::fs::create_dir_all(&tmp).await?;
-        let file = cookie_file(cookie, cookie_domain(url), &tmp.to_string_lossy()).await?;
+        let tmp = crate::util::work_tempdir().map_err(|e| AppError::Internal(e.to_string()))?;
+        let file = cookie_file(cookie, cookie_domain(url), &tmp.path().to_string_lossy()).await?;
         args.push("--cookies".into());
         args.push(file.to_string_lossy().into_owned());
         if crate::urlnorm::platform_of(url) != "bilibili" {
             args.push("--impersonate".into());
             args.push("chrome".into());
         }
+        cookie_tmp = Some(tmp);
     }
     args.push(url.to_string());
     let out = run_ytdlp(&args, 90).await?;
+    drop(cookie_tmp);
     let mut info: Value = serde_json::from_str(&out)
         .map_err(|_| AppError::ToolExecution("yt-dlp 未能解析该链接".into()))?;
     if let Some(Value::Array(entries)) = info.get("entries").cloned() {
@@ -264,6 +281,7 @@ pub async fn url_to_wav(
     extra_headers: &str,
 ) -> AppResult<()> {
     let mut cmd = Command::new("ffmpeg");
+    scratch_env(&mut cmd, &crate::util::scratch_dir());
     cmd.arg("-y")
         .arg("-hide_banner")
         .arg("-loglevel")
@@ -286,19 +304,18 @@ pub async fn url_to_wav(
         .map_err(|_| AppError::Timeout("音频拉取超时".into()))?
         .map_err(|e| AppError::ToolExecution(format!("无法运行 ffmpeg: {e}")))?;
     if !output.status.success() {
-        return Err(AppError::ToolExecution(
-            String::from_utf8_lossy(&output.stderr)
-                .chars()
-                .take(500)
-                .collect(),
-        ));
+        return Err(AppError::ToolExecution(tool_error(
+            &String::from_utf8_lossy(&output.stderr),
+        )));
     }
     Ok(())
 }
 
 /// 用 ffmpeg 转成 16kHz 单声道 WAV。
 pub async fn to_wav(src: &str, dst: &str) -> AppResult<()> {
-    let output = Command::new("ffmpeg")
+    let mut cmd = Command::new("ffmpeg");
+    scratch_env(&mut cmd, &crate::util::scratch_dir());
+    let output = cmd
         .args([
             "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", dst,
         ])
@@ -309,12 +326,9 @@ pub async fn to_wav(src: &str, dst: &str) -> AppResult<()> {
         .await
         .map_err(|e| AppError::ToolExecution(format!("无法运行 ffmpeg: {e}")))?;
     if !output.status.success() {
-        return Err(AppError::ToolExecution(
-            String::from_utf8_lossy(&output.stderr)
-                .chars()
-                .take(500)
-                .collect(),
-        ));
+        return Err(AppError::ToolExecution(tool_error(
+            &String::from_utf8_lossy(&output.stderr),
+        )));
     }
     Ok(())
 }

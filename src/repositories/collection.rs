@@ -63,6 +63,23 @@ pub async fn create_collection(pool: &SqlitePool, name: &str) -> Result<Value, s
     }))
 }
 
+/// 按名称找最近的合集，便于把同一选集再次放进同一个合集。
+pub async fn find_collection_by_name(
+    pool: &SqlitePool,
+    name: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let name = truncate_chars(name.trim(), 80);
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let row =
+        sqlx::query("SELECT id FROM collections WHERE name = ? ORDER BY updated_at DESC LIMIT 1")
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|r| r.get::<String, _>("id")))
+}
+
 /// 删除合集及其条目，等价于 `store.delete_collection`。
 pub async fn delete_collection(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -121,6 +138,15 @@ pub async fn get_collection(pool: &SqlitePool, id: &str) -> Result<Option<Value>
     })))
 }
 
+/// 批量写入合集条目时使用的一行。
+pub struct CollectionItemInput {
+    pub url: String,
+    pub title: String,
+    pub author: String,
+    pub cover: String,
+    pub duration: i64,
+}
+
 /// 添加/更新合集条目并刷新合集时间，等价于 `store.add_collection_item`。
 pub async fn add_collection_item(
     pool: &SqlitePool,
@@ -131,25 +157,46 @@ pub async fn add_collection_item(
     cover: &str,
     duration: i64,
 ) -> Result<(), sqlx::Error> {
+    let item = CollectionItemInput {
+        url: url.to_string(),
+        title: title.to_string(),
+        author: author.to_string(),
+        cover: cover.to_string(),
+        duration,
+    };
+    add_collection_items(pool, collection_id, &[item]).await
+}
+
+/// 在一个事务里写入多行合集条目，避免逐条提交。
+pub async fn add_collection_items(
+    pool: &SqlitePool,
+    collection_id: &str,
+    items: &[CollectionItemInput],
+) -> Result<(), sqlx::Error> {
+    if items.is_empty() {
+        return Ok(());
+    }
     let now = now_ts();
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO collection_items(collection_id, url, title, author, cover, duration, added_at, updated_at)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(collection_id, url) DO UPDATE SET
-             title=excluded.title, author=excluded.author, cover=excluded.cover,
-             duration=excluded.duration, updated_at=excluded.updated_at",
-    )
-    .bind(collection_id)
-    .bind(url)
-    .bind(truncate_chars(title, 300))
-    .bind(truncate_chars(author, 200))
-    .bind(truncate_chars(cover, 500))
-    .bind(duration)
-    .bind(now)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
+    for item in items {
+        sqlx::query(
+            "INSERT INTO collection_items(collection_id, url, title, author, cover, duration, added_at, updated_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(collection_id, url) DO UPDATE SET
+                 title=excluded.title, author=excluded.author, cover=excluded.cover,
+                 duration=excluded.duration, updated_at=excluded.updated_at",
+        )
+        .bind(collection_id)
+        .bind(&item.url)
+        .bind(truncate_chars(&item.title, 300))
+        .bind(truncate_chars(&item.author, 200))
+        .bind(truncate_chars(&item.cover, 500))
+        .bind(item.duration)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query("UPDATE collections SET updated_at = ? WHERE id = ?")
         .bind(now)
         .bind(collection_id)
@@ -157,6 +204,57 @@ pub async fn add_collection_item(
         .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// 从所有合集里去掉这些地址。缓存键和原始链接都删，避免只删掉其中一种写法。
+/// 只刷新真正被删掉条目的合集时间，避免无关合集被顶到列表最前面。
+pub async fn remove_urls_everywhere(
+    pool: &SqlitePool,
+    urls: &[String],
+) -> Result<u64, sqlx::Error> {
+    if urls.is_empty() {
+        return Ok(0);
+    }
+    let mut removed = 0u64;
+    let mut touched = std::collections::HashSet::new();
+    let mut tx = pool.begin().await?;
+    for url in urls {
+        let rows = sqlx::query("SELECT DISTINCT collection_id FROM collection_items WHERE url = ?")
+            .bind(url)
+            .fetch_all(&mut *tx)
+            .await?;
+        for row in rows {
+            touched.insert(row.get::<String, _>("collection_id"));
+        }
+        let result = sqlx::query("DELETE FROM collection_items WHERE url = ?")
+            .bind(url)
+            .execute(&mut *tx)
+            .await?;
+        removed += result.rows_affected();
+    }
+    let now = crate::util::now_ts();
+    for id in touched {
+        sqlx::query("UPDATE collections SET updated_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(removed)
+}
+
+/// 所有合集里出现过的地址，用于判断删除后是否仍被其它合集引用。
+pub async fn all_item_urls(
+    pool: &SqlitePool,
+) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+    let rows = sqlx::query("SELECT DISTINCT url FROM collection_items")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| r.get::<String, _>("url"))
+        .collect())
 }
 
 /// 移除合集条目，等价于 `store.remove_collection_item`。

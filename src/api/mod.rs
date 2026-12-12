@@ -23,6 +23,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/videos/transcript", post(videos::transcript))
         .route("/api/v1/videos/transcripts", post(batch::transcripts))
         .route("/api/v1/videos/download-batch", post(batch::download_batch))
+        .route("/api/v1/videos/forget", post(videos::forget))
         .route("/api/v1/videos/analyze", post(ai::analyze))
         .route("/api/v1/videos/chapters", post(ai::chapters))
         .route("/api/v1/videos/polish", post(ai::polish))
@@ -38,6 +39,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/collections",
             get(collections::list).post(collections::create),
+        )
+        .route(
+            "/api/v1/collections/import",
+            post(collections::import_items),
         )
         .route(
             "/api/v1/collections/:id",

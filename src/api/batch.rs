@@ -47,17 +47,11 @@ fn sse_response(
         .into_response()
 }
 
-fn stable_url(url: &str) -> String {
-    match urlnorm::platform_of(url) {
-        "bilibili" | "douyin" => urlnorm::cache_key(url),
-        _ => url.to_string(),
-    }
-}
-
 fn take_urls(body: &Value) -> AppResult<Vec<String>> {
-    let raw = body.get("urls").and_then(Value::as_array).ok_or_else(|| {
-        AppError::InvalidInput("请选择要处理的视频".into())
-    })?;
+    let raw = body
+        .get("urls")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::InvalidInput("请选择要处理的视频".into()))?;
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
     for item in raw {
@@ -71,7 +65,7 @@ fn take_urls(body: &Value) -> AppResult<Vec<String>> {
                 "批量处理目前只支持哔哩哔哩和抖音链接".into(),
             ));
         }
-        let key = stable_url(&normalized);
+        let key = urlnorm::stable_url(&normalized);
         if seen.insert(key.clone()) {
             urls.push(key);
         }
@@ -191,7 +185,7 @@ async fn transcribe_one(
     progress: mpsc::UnboundedSender<Progress>,
 ) -> AppResult<Value> {
     let url = canonical_url(&state, &url).await;
-    let url = stable_url(&url);
+    let url = urlnorm::stable_url(&url);
     let lock = state.lock_for(&url).clone();
     let _guard = lock.lock().await;
     if !refresh {
@@ -329,7 +323,10 @@ fn download_owner(path: &str) -> Option<&str> {
 }
 
 fn pack_dest(paths: &[String]) -> String {
-    let owners: Vec<&str> = paths.iter().filter_map(|path| download_owner(path)).collect();
+    let owners: Vec<&str> = paths
+        .iter()
+        .filter_map(|path| download_owner(path))
+        .collect();
     if let Some(id) = owners.first() {
         if owners.iter().all(|item| item == id) {
             return format!("static/downloads/{id}/pack.zip");
@@ -344,27 +341,53 @@ fn pack_dest(paths: &[String]) -> String {
 fn is_download_path(path: &str) -> bool {
     let path = path.replace('\\', "/");
     path.starts_with("static/downloads/")
-        && !path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        && !path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
-const ZIP_PY: &str = r#"
-import json, sys, zipfile
-spec = json.load(sys.stdin)
-with zipfile.ZipFile(spec["dest"], "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
-    used = set()
-    for item in spec["files"]:
-        name = item.get("name") or "video.mp4"
-        base, dot, ext = name.rpartition(".")
-        stem = base if dot else name
-        suffix = ("." + ext) if dot else ""
-        candidate = name
-        n = 2
-        while candidate in used:
-            candidate = f"{stem}_{n}{suffix}"
-            n += 1
-        used.add(candidate)
-        zf.write(item["path"], candidate)
-"#;
+/// 纯 Rust 打包（不压缩），避免依赖 Python 运行时。
+fn write_zip_blocking(
+    dest: &std::path::Path,
+    files: &[(std::path::PathBuf, String)],
+) -> Result<i64, String> {
+    let file = std::fs::File::create(dest).map_err(|err| format!("无法创建压缩包：{err}"))?;
+    let mut writer = zip::ZipWriter::new(file);
+    let mut used = HashSet::new();
+    for (path, name) in files {
+        // 同名文件按 Python 版规则追加 _2、_3 后缀。
+        let (stem, suffix) = match name.rsplit_once('.') {
+            Some((base, ext)) if !base.is_empty() => (base.to_string(), format!(".{ext}")),
+            _ => (name.clone(), String::new()),
+        };
+        let mut candidate = name.clone();
+        let mut n = 2;
+        while used.contains(&candidate) {
+            candidate = format!("{stem}_{n}{suffix}");
+            n += 1;
+        }
+        used.insert(candidate.clone());
+        let mut src =
+            std::fs::File::open(path).map_err(|err| format!("读取待打包文件失败：{err}"))?;
+        let len = src
+            .metadata()
+            .map_err(|err| format!("读取待打包文件失败：{err}"))?
+            .len();
+        // 与 Python 的 allowZip64 一致：只有超大文件才写 Zip64 扩展。
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .large_file(len > u32::MAX as u64);
+        writer
+            .start_file(&candidate, options)
+            .map_err(|err| format!("写入压缩包失败：{err}"))?;
+        std::io::copy(&mut src, &mut writer).map_err(|err| format!("写入压缩包失败：{err}"))?;
+    }
+    writer.finish().map_err(|err| format!("打包失败：{err}"))?;
+    let len = std::fs::metadata(dest)
+        .map_err(|err| format!("打包失败：{err}"))?
+        .len();
+    Ok(len as i64)
+}
 
 async fn write_zip(dest: &str, files: &[(String, String)]) -> AppResult<i64> {
     let root = std::env::current_dir().map_err(|err| AppError::Internal(err.to_string()))?;
@@ -378,47 +401,20 @@ async fn write_zip(dest: &str, files: &[(String, String)]) -> AppResult<i64> {
         if !is_download_path(path) {
             continue;
         }
-        payload.push(json!({
-            "path": root.join(path).to_string_lossy(),
-            "name": name,
-        }));
+        payload.push((root.join(path), name.clone()));
     }
     if payload.is_empty() {
         return Err(AppError::ToolExecution("没有可以打包的文件".into()));
     }
-    let spec = json!({ "dest": dest_abs.to_string_lossy(), "files": payload });
-    let mut child = tokio::process::Command::new("python3")
-        .arg("-c")
-        .arg(ZIP_PY)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|err| AppError::ToolExecution(format!("无法打包：{err}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        stdin
-            .write_all(spec.to_string().as_bytes())
-            .await
-            .map_err(|err| AppError::ToolExecution(format!("无法写入压缩包：{err}")))?;
-    }
-    let output = child
-        .wait_with_output()
+    // 打包是阻塞 IO，放到阻塞线程池，避免卡住运行时。
+    let size = tokio::task::spawn_blocking(move || write_zip_blocking(&dest_abs, &payload))
         .await
-        .map_err(|err| AppError::ToolExecution(format!("打包失败：{err}")))?;
-    if !output.status.success() {
-        let detail: String = String::from_utf8_lossy(&output.stderr).chars().take(300).collect();
-        return Err(AppError::ToolExecution(if detail.is_empty() {
-            "打包失败".into()
-        } else {
-            detail
-        }));
-    }
-    let len = tokio::fs::metadata(&dest_abs).await?.len();
-    if len == 0 {
+        .map_err(|err| AppError::Internal(err.to_string()))?
+        .map_err(AppError::ToolExecution)?;
+    if size == 0 {
         return Err(AppError::ToolExecution("压缩包是空的".into()));
     }
-    Ok(len as i64)
+    Ok(size)
 }
 
 /// POST /api/v1/videos/download-batch —— 按顺序下载，多于一个文件时再打包。
@@ -577,4 +573,32 @@ pub async fn download_batch(
         }));
     };
     Ok(sse_response(stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_zip_blocking;
+
+    #[test]
+    fn zip_keeps_every_file_and_dedupes_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.mp4");
+        let second = dir.path().join("second.mp4");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        let dest = dir.path().join("out.zip");
+        let size = write_zip_blocking(
+            &dest,
+            &[
+                (first, "剧集.mp4".to_string()),
+                (second, "剧集.mp4".to_string()),
+            ],
+        )
+        .unwrap();
+        assert!(size > 0);
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+        assert_eq!(archive.len(), 2);
+        assert!(archive.by_name("剧集.mp4").is_ok());
+        assert!(archive.by_name("剧集_2.mp4").is_ok());
+    }
 }

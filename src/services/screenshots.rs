@@ -82,9 +82,7 @@ async fn douyin_source(http: &reqwest::Client, url: &str) -> AppResult<Source> {
         douyin_cdp::save_video(http, url, Path::new(&path)).await?;
     }
     if !file_ready(&path).await {
-        return Err(AppError::ExternalService(
-            "没有拿到可截图的抖音视频".into(),
-        ));
+        return Err(AppError::ExternalService("没有拿到可截图的抖音视频".into()));
     }
     Ok(Source {
         input: path,
@@ -101,7 +99,12 @@ async fn file_ready(path: &str) -> bool {
 }
 
 /// 抓取单帧，对应 `shots._grab`。
-async fn grab(stream_url: &str, timestamp: f64, path: &str, referer: Option<&str>) -> AppResult<()> {
+async fn grab(
+    stream_url: &str,
+    timestamp: f64,
+    path: &str,
+    referer: Option<&str>,
+) -> AppResult<()> {
     let headers = referer.map(|referer| format!("Referer: {referer}\r\nUser-Agent: {UA}\r\n"));
     let ss = format!("{:.3}", timestamp.max(0.1));
     let mut command = tokio::process::Command::new("ffmpeg");
@@ -171,7 +174,8 @@ pub async fn capture(
     }
 
     let source = stream_url(http, url).await?;
-    let safe_id: String = source.id
+    let safe_id: String = source
+        .id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();

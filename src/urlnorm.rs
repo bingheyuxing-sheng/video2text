@@ -33,9 +33,7 @@ fn bvid_re() -> &'static Regex {
 
 fn aweme_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:/video/|/share/video/|modal_id=)(\d{10,})").unwrap()
-    })
+    RE.get_or_init(|| Regex::new(r"(?i)(?:/video/|/share/video/|modal_id=)(\d{10,})").unwrap())
 }
 
 const TRAILING: &[char] = &[
@@ -168,6 +166,14 @@ pub fn cache_key(url: &str) -> String {
     bili_canonical(&bvid, page_of(url))
 }
 
+/// 稳定的存储地址：B 站/抖音压成缓存键，其它平台保留原样。
+pub fn stable_url(url: &str) -> String {
+    match platform_of(url) {
+        "bilibili" | "douyin" => cache_key(url),
+        _ => url.to_string(),
+    }
+}
+
 /// 从一段粘贴文本里取出全部视频链接，按出现顺序去重。
 ///
 /// B 站与抖音会收成稳定地址，因此同一视频的分享参数不会被当成两条。
@@ -190,7 +196,9 @@ pub fn normalize_urls(raw: &str) -> Vec<String> {
     for matched in bvid_re().find_iter(&text) {
         let start = matched.start();
         let end = matched.end();
-        let inside_url = spans.iter().any(|(span_start, span_end)| start >= *span_start && end <= *span_end);
+        let inside_url = spans
+            .iter()
+            .any(|(span_start, span_end)| start >= *span_start && end <= *span_end);
         if inside_url {
             continue;
         }
@@ -203,11 +211,7 @@ pub fn normalize_urls(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (_, url) in found {
-        let stored = if platform_of(&url) == "bilibili" || platform_of(&url) == "douyin" {
-            cache_key(&url)
-        } else {
-            url
-        };
+        let stored = stable_url(&url);
         if stored.is_empty() || !seen.insert(stored.clone()) {
             continue;
         }
@@ -244,6 +248,14 @@ pub fn bvid_of(url: &str) -> Option<String> {
     bvid_re().find(url).map(|m| m.as_str().to_string())
 }
 
+/// 抖音 aweme / video id。
+pub fn aweme_id_of(url: &str) -> Option<String> {
+    aweme_id_re()
+        .captures(url)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{bili_canonical, cache_key, normalize_urls, page_of};
@@ -254,9 +266,18 @@ mod tests {
         let tracked = "https://www.bilibili.com/video/BV1gr4y1U7CY/?spm_id_from=333.337.search-card.all.click&vd_source=7900d5aa6f9b36fd82d8f24205e17275";
         assert_eq!(page_of(tracked), 1);
         assert_eq!(cache_key(tracked), bare);
-        assert_eq!(cache_key("https://www.bilibili.com/video/BV1gr4y1U7CY?p=1"), bare);
-        assert_eq!(cache_key("https://www.bilibili.com/video/BV1gr4y1U7CY?p=2&vd_source=abc"), bili_canonical("BV1gr4y1U7CY", 2));
-        assert_eq!(cache_key("https://www.bilibili.com/video/BV1gr4y1U7CY?p=02"), bili_canonical("BV1gr4y1U7CY", 2));
+        assert_eq!(
+            cache_key("https://www.bilibili.com/video/BV1gr4y1U7CY?p=1"),
+            bare
+        );
+        assert_eq!(
+            cache_key("https://www.bilibili.com/video/BV1gr4y1U7CY?p=2&vd_source=abc"),
+            bili_canonical("BV1gr4y1U7CY", 2)
+        );
+        assert_eq!(
+            cache_key("https://www.bilibili.com/video/BV1gr4y1U7CY?p=02"),
+            bili_canonical("BV1gr4y1U7CY", 2)
+        );
     }
 
     #[test]
@@ -285,12 +306,4 @@ mod tests {
             ]
         );
     }
-}
-
-/// 抖音 aweme / video id。
-pub fn aweme_id_of(url: &str) -> Option<String> {
-    aweme_id_re()
-        .captures(url)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
 }

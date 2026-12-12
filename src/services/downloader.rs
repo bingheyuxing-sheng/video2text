@@ -74,7 +74,9 @@ pub async fn streams(http: &reqwest::Client, url: &str) -> AppResult<Value> {
     let duration = if target.duration > 0 {
         target.duration
     } else {
-        data.get("duration").and_then(Value::as_i64).unwrap_or_default()
+        data.get("duration")
+            .and_then(Value::as_i64)
+            .unwrap_or_default()
     };
     Ok(json!({
         "bvid": bvid,
@@ -93,7 +95,10 @@ pub async fn streams(http: &reqwest::Client, url: &str) -> AppResult<Value> {
 fn episode_filename(page: i64, title: &str) -> String {
     let padded = format!("{page:02}_");
     let plain = format!("{page}_");
-    if title.starts_with(&padded) || title.starts_with(&plain) || title.starts_with(&format!("{page} ")) {
+    if title.starts_with(&padded)
+        || title.starts_with(&plain)
+        || title.starts_with(&format!("{page} "))
+    {
         title.to_string()
     } else {
         format!("{padded}{title}")
@@ -158,7 +163,7 @@ async fn download_file(
         progress(done, total);
     }
     tokio::io::AsyncWriteExt::flush(&mut file).await?;
-        Ok(done)
+    Ok(done)
 }
 
 fn media_urls(info: &Value, plural: &str, single: &str) -> Vec<String> {
@@ -173,7 +178,11 @@ fn media_urls(info: &Value, plural: &str, single: &str) -> Vec<String> {
         })
         .unwrap_or_default();
     if urls.is_empty() {
-        if let Some(url) = info.get(single).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(url) = info
+            .get(single)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             urls.push(url.to_string());
         }
     }
@@ -211,8 +220,16 @@ where
     Err(last)
 }
 
+/// ffmpeg 的临时文件也放到可用的磁盘上，避免 /tmp 满时合并失败。
+fn with_scratch(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    let dir = crate::util::scratch_dir();
+    cmd.env("TMPDIR", &dir).env("TEMP", &dir).env("TMP", &dir)
+}
+
 async fn merge(video_path: &str, audio_path: &str, out_path: &str) -> AppResult<()> {
-    let output = tokio::process::Command::new("ffmpeg")
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    with_scratch(&mut cmd);
+    let output = cmd
         .args([
             "-hide_banner",
             "-loglevel",
@@ -265,11 +282,7 @@ pub(crate) fn safe_name(title: &str, ext: &str) -> String {
     format!("{}{ext}", name.chars().take(80).collect::<String>())
 }
 
-fn report(
-    progress: Option<&UnboundedSender<(String, i64, String)>>,
-    pct: i64,
-    message: &str,
-) {
+fn report(progress: Option<&UnboundedSender<(String, i64, String)>>, pct: i64, message: &str) {
     if let Some(tx) = progress {
         let _ = tx.send(("download".into(), pct, message.to_string()));
     }
@@ -318,7 +331,7 @@ pub async fn prepare(
         }
     }
 
-    let tmp = tempfile::tempdir().map_err(|e| AppError::Internal(e.to_string()))?;
+    let tmp = crate::util::work_tempdir().map_err(|e| AppError::Internal(e.to_string()))?;
     let report = |stage: &str, pct: i64, message: &str| {
         if let Some(tx) = progress {
             let _ = tx.send((stage.to_string(), pct, message.to_string()));
@@ -417,7 +430,11 @@ async fn prepare_douyin(
     } else {
         video_path.clone()
     };
-    let public_name = if kind == "audio" { "audio.m4a" } else { "video.mp4" };
+    let public_name = if kind == "audio" {
+        "audio.m4a"
+    } else {
+        "video.mp4"
+    };
 
     let video_ready = tokio::fs::metadata(&video_path)
         .await
@@ -450,7 +467,12 @@ async fn prepare_douyin(
     let have_video = video_ready;
     if refresh || !have_video {
         report(progress, 18, "正在打开抖音页面并抓取视频流…");
-        let saved = crate::integrations::douyin_cdp::save_video(http, url, std::path::Path::new(&video_path)).await?;
+        let saved = crate::integrations::douyin_cdp::save_video(
+            http,
+            url,
+            std::path::Path::new(&video_path),
+        )
+        .await?;
         let fallback = format!("抖音_{id}");
         let title = if saved.title.is_empty() {
             fallback.as_str()
@@ -491,8 +513,9 @@ async fn prepare_douyin(
 const MIN_BYTES: u64 = 30_000;
 
 async fn extract_audio(video: &str, audio: &str) -> AppResult<()> {
-    let _ = tokio::fs::create_dir_all("data/tmp").await;
-    let output = tokio::process::Command::new("ffmpeg")
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    with_scratch(&mut cmd);
+    let output = cmd
         .args([
             "-hide_banner",
             "-loglevel",
@@ -507,7 +530,6 @@ async fn extract_audio(video: &str, audio: &str) -> AppResult<()> {
             "192k",
             audio,
         ])
-        .env("TMPDIR", "data/tmp")
         .stdin(std::process::Stdio::null())
         .output()
         .await
@@ -548,8 +570,14 @@ mod tests {
 
     #[test]
     fn episode_filename_does_not_repeat_the_page_number() {
-        assert_eq!(super::episode_filename(65, "65_测试容器上的微服务"), "65_测试容器上的微服务");
+        assert_eq!(
+            super::episode_filename(65, "65_测试容器上的微服务"),
+            "65_测试容器上的微服务"
+        );
         assert_eq!(super::episode_filename(1, "01_教程简介"), "01_教程简介");
-        assert_eq!(super::episode_filename(2, "docker为什么出现"), "02_docker为什么出现");
+        assert_eq!(
+            super::episode_filename(2, "docker为什么出现"),
+            "02_docker为什么出现"
+        );
     }
 }

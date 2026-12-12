@@ -5,29 +5,17 @@ use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 use video2text::{api, repositories, state};
 
-fn prefer_writable_tmpdir() {
-    let fallback = std::env::current_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("data/tmp");
-    let _ = std::fs::create_dir_all(&fallback);
-    let probe = std::env::temp_dir().join(format!(".v2t-{}", std::process::id()));
-    if std::fs::write(&probe, b"ok").is_err() {
-        std::env::set_var("TMPDIR", &fallback);
-    } else {
-        let _ = std::fs::remove_file(probe);
-    }
-}
-
 #[tokio::main]
 async fn main() {
-    // /tmp 写满时，语音识别和 ffmpeg 改用家目录下的临时目录。
-    prefer_writable_tmpdir();
     // 日志：默认 info，可用 RUST_LOG 覆盖
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    // /tmp 只剩十几兆时，语音识别和下载改用项目下的 data/tmp。
+    tracing::info!(dir = %video2text::util::scratch_dir().display(), "临时目录已就绪");
 
     let state = Arc::new(
         state::AppState::new()

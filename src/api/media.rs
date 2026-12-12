@@ -81,7 +81,11 @@ pub async fn download_file(
     if url.is_empty() {
         return Err(AppError::InvalidInput("没有识别到视频链接".into()));
     }
-    let kind = if form.kind == "audio" { "audio" } else { "video" };
+    let kind = if form.kind == "audio" {
+        "audio"
+    } else {
+        "video"
+    };
     let url = canonical_url(&state, &url).await;
     let lock = state.lock_for(&format!("{url}|download|{kind}")).clone();
     let _guard = lock.lock().await;
@@ -90,7 +94,11 @@ pub async fn download_file(
     let filename = result
         .get("filename")
         .and_then(Value::as_str)
-        .unwrap_or(if kind == "audio" { "audio.m4a" } else { "video.mp4" });
+        .unwrap_or(if kind == "audio" {
+            "audio.m4a"
+        } else {
+            "video.mp4"
+        });
     let rel = public.trim_start_matches('/');
     if !rel.starts_with("static/downloads/") || rel.contains("..") {
         return Err(AppError::Internal("下载路径无效".into()));
@@ -113,7 +121,11 @@ pub async fn download_file(
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(if kind == "audio" { "audio/mp4" } else { "video/mp4" }),
+        HeaderValue::from_static(if kind == "audio" {
+            "audio/mp4"
+        } else {
+            "video/mp4"
+        }),
     );
     headers.insert(
         header::CONTENT_LENGTH,
@@ -269,9 +281,7 @@ pub async fn play(
     }
 
     match fetch_upstream(&state.http, &play_url, range.as_ref()).await {
-        Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 206 => {
-            proxy_body(resp)
-        }
+        Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 206 => proxy_body(resp),
         _ => match refresh_play_url(&state, &page).await {
             Ok(url) => match fetch_upstream(&state.http, &url, range.as_ref()).await {
                 Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 206 => {
@@ -312,9 +322,7 @@ async fn refresh_play_url(state: &AppState, page: &str) -> AppResult<String> {
         .unwrap_or("")
         .to_string();
     if play.is_empty() {
-        return Err(AppError::ExternalService(
-            "没有拿到可播放的视频地址".into(),
-        ));
+        return Err(AppError::ExternalService("没有拿到可播放的视频地址".into()));
     }
     if let Ok(Some(mut cached)) = crate::repositories::content::get(&state.db, page).await {
         cached.content["playUrl"] = Value::String(play.clone());
@@ -361,9 +369,9 @@ fn proxy_body(resp: reqwest::Response) -> Response {
         builder = builder.header(header::ACCEPT_RANGES, "bytes");
     }
     builder = builder.header(header::CACHE_CONTROL, "private, max-age=120");
-    let stream = resp.bytes_stream().map(|chunk| {
-        chunk.map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))
-    });
+    let stream = resp
+        .bytes_stream()
+        .map(|chunk| chunk.map_err(std::io::Error::other));
     builder
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())

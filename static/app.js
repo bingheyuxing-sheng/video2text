@@ -319,13 +319,65 @@ function patchHistory(url, patch) {
   saveHistory(loadJson(HIST_KEY, []).map((item) => (item.url === url ? { ...item, ...patch } : item)));
 }
 
+// 删除后短时间内抑制在途请求把这条视频写回「最近」，过期后照常记录。
+const FORGET_TTL = 30000;
+
+function markForgotten(urls) {
+  if (!state.forgotten) state.forgotten = new Map();
+  const until = Date.now() + FORGET_TTL;
+  (urls || []).filter(Boolean).forEach((url) => state.forgotten.set(url, until));
+}
+
+function unmarkForgotten(urls) {
+  (urls || []).forEach((url) => state.forgotten?.delete(url));
+}
+
+function isForgotten(url) {
+  const until = state.forgotten?.get(url);
+  if (!until) return false;
+  if (Date.now() < until) return true;
+  state.forgotten.delete(url);
+  return false;
+}
+
+async function forgetVideos(urls) {
+  const list = [...new Set((urls || []).filter(Boolean))];
+  if (!list.length) return;
+  const active = list.includes(state.url);
+  markForgotten(list);
+  try {
+    await api("/api/v1/videos/forget", {
+      method: "POST",
+      body: JSON.stringify({ urls: list }),
+    });
+  } catch (error) {
+    unmarkForgotten(list);
+    toast(`删除失败：${error.message}`);
+    return;
+  }
+  state.selected.clear();
+  state.selecting = false;
+  removeHistory(list);
+  if (active) {
+    jobs.transcript?.abort();
+    state.token += 1;
+    state.url = "";
+    state.view = "home";
+    state.collection = null;
+    setUrlParam("");
+    paintHome();
+  }
+  await refreshCollections();
+  toast(list.length > 1 ? `已删除 ${list.length} 条，合集和本机文件已一起清掉` : "已删除，本机文件已清掉");
+}
+
 function removeHistory(urls) {
   const drop = new Set(urls.filter(Boolean));
   saveHistory(loadJson(HIST_KEY, []).filter((item) => !drop.has(item.url)));
 }
 
 function remember(content) {
-  if (!content?.url) return;
+  if (!content?.url || isForgotten(content.url)) return;
   const prev = loadJson(HIST_KEY, []).find((item) => item.url === content.url);
   const list = loadJson(HIST_KEY, []).filter((item) => item.url !== content.url);
   list.unshift({
@@ -659,7 +711,15 @@ function paintSide() {
     const count = state.selected.size;
     scroll.append(h("div", { class: "select-bar" },
       h("span", { text: `已选 ${count}` }),
-      h("span", { class: "select-dot", text: "·" }),
+      h("button", { class: "text-btn", type: "button", "data-act": "history-select-all", text: "全选" }),
+      h("button", { class: "text-btn", type: "button", "data-act": "history-select-none", text: "全不选" }),
+      h("button", {
+        class: "text-btn",
+        type: "button",
+        "data-act": "history-download-selected",
+        disabled: count ? null : "disabled",
+        text: "下载",
+      }),
       h("button", {
         class: "text-btn danger",
         type: "button",
@@ -667,7 +727,6 @@ function paintSide() {
         disabled: count ? null : "disabled",
         text: "删除",
       }),
-      h("span", { class: "select-dot", text: "·" }),
       h("button", { class: "text-btn", type: "button", "data-act": "history-select-done", text: "完成" })));
   }
   if (!history.length) scroll.append(h("div", { class: "side-item" }, h("span", { text: "打开过的视频会记在这里" })));
@@ -1983,8 +2042,17 @@ async function openCollection(id) {
     return;
   }
   state.collectionMessages = loadJsonSession(`video2text.collectionChat.${id}`);
+  if (state.collectionListOpen == null) state.collectionListOpen = true;
   paintSide();
   paintCollection();
+}
+
+function setCollectionList(open) {
+  state.collectionListOpen = !!open;
+  const panel = $("col-fold");
+  if (panel) panel.classList.toggle("open", state.collectionListOpen);
+  const mark = $("col-fold-mark");
+  if (mark) mark.textContent = state.collectionListOpen ? "收起" : "展开";
 }
 
 function paintCollection() {
@@ -1997,7 +2065,7 @@ function paintCollection() {
       h("div", { class: "tool-group" },
         h("button", { class: "primary", type: "button", "data-act": "sum-collection", text: "生成合集总览" }),
         h("button", { class: "tool", type: "button", "data-act": "delete-collection", "data-id": item.id, text: "删除合集" }))),
-    h("p", { class: "muted", id: "col-progress", text: `${(item.items || []).length} 个视频` }),
+    h("p", { class: "muted", id: "col-progress" }),
   );
   const list = h("div", { class: "item-list" });
   for (const video of item.items || []) {
@@ -2015,7 +2083,20 @@ function paintCollection() {
     list.append(row);
   }
   if (!(item.items || []).length) list.append(h("div", { class: "empty" }, h("b", { text: "合集还是空的" }), "打开一个视频后，用右上角的「添加合集」放进来。"));
-  main.append(list);
+  const open = state.collectionListOpen !== false;
+  const head = h("button", {
+    type: "button",
+    class: "fold-head",
+    "data-act": "toggle-col-list",
+    "aria-expanded": open ? "true" : "false",
+  },
+    h("span", { text: `视频列表 · ${(item.items || []).length}` }),
+    h("span", { id: "col-fold-mark", class: "fold-mark", text: open ? "收起" : "展开" }));
+  const body = h("div", { class: "fold-body" }, h("div", { class: "fold-body-inner" }, list));
+  main.append(h("section", {
+    id: "col-fold",
+    class: open ? "fold open" : "fold",
+  }, head, body));
   const summary = h("div", { id: "col-summary" });
   renderMarkdown(item.summary || "", summary);
   main.append(summary);
@@ -2253,7 +2334,7 @@ async function submitComposer(raw) {
     const episodes = data.series?.episodes || [];
     if (episodes.length > 1) {
       state.series = data.series;
-      openSeriesPicker(data.series, urls[0] || "");
+      openSeriesPicker(data.series, urls[0] || "", { autoExtract: true });
       return;
     }
     if (urls.length > 1) {
@@ -2266,7 +2347,7 @@ async function submitComposer(raw) {
           url,
           duration: 0,
         })),
-      }, "");
+      }, "", { autoExtract: true });
       return;
     }
     if (urls.length === 1) {
@@ -2327,6 +2408,46 @@ function paintSeriesRunning() {
   });
 }
 
+async function downloadSelected(urls) {
+  const list = [...new Set((urls || []).filter(Boolean))];
+  if (!list.length) {
+    toast("请先选择要下载的视频");
+    return;
+  }
+  if (list.length === 1) {
+    toast("正在准备视频，好了会直接保存", 20000);
+    startFileDownload("video", list[0]);
+    return;
+  }
+  toast(`正在下载 ${list.length} 个视频，完成后会打包保存`, 30000);
+  let archive = null;
+  let failed = 0;
+  try {
+    await sse("/api/v1/videos/download-batch", {
+      urls: list,
+      kind: "video",
+      refresh: false,
+      filename: "所选视频",
+    }, (event, data) => {
+      if (event === "archive") archive = data;
+      else if (event === "item" && data.status !== "done") failed += 1;
+      else if (event === "progress" && data.message) toast(data.message, 30000);
+    }, job("history-download"));
+    if (archive?.url) {
+      triggerBrowserDownload(archive.url, archive.filename || "所选视频.zip");
+      const saved = Number(archive.count) || 1;
+      const label = saved > 1 ? "压缩包已开始保存" : "视频已开始保存";
+      toast(failed ? `${label}，${failed} 个下载失败` : label);
+    } else if (failed) {
+      toast(`${failed} 个视频下载失败`);
+    } else {
+      toast("没有可下载的视频");
+    }
+  } catch (error) {
+    if (error.name !== "AbortError") toast(error.message);
+  }
+}
+
 function triggerBrowserDownload(url, filename) {
   const link = h("a", { href: url, download: filename || "" });
   document.body.append(link);
@@ -2334,7 +2455,7 @@ function triggerBrowserDownload(url, filename) {
   link.remove();
 }
 
-function openSeriesPicker(series, sourceUrl) {
+function openSeriesPicker(series, sourceUrl, options = {}) {
   const episodes = Array.isArray(series?.episodes) ? series.episodes : [];
   if (episodes.length < 2) {
     const only = episodes[0]?.url;
@@ -2389,7 +2510,7 @@ function openSeriesPicker(series, sourceUrl) {
       h("div", { class: "dialog-head" },
         h("h3", { text: series.title || "选集" }),
         h("button", { class: "icon-btn", type: "button", "data-act": "close-modal", text: "×" })),
-      h("p", { class: "muted", text: `${episodes.length} 集${total ? ` · ${fmt(total)}` : ""}。勾选后可以提取文字，或下载视频并打包。` }),
+      h("p", { class: "muted", text: `${episodes.length} 集${total ? ` · ${fmt(total)}` : ""}。勾选的分集会放进同一个合集并开始提取，完成后自动关闭。` }),
       h("div", { class: "series-tools" },
         h("button", { type: "button", id: "series-all", "data-act": "series-all", text: "全选" }),
         h("button", { type: "button", id: "series-none", "data-act": "series-none", text: "全不选" }),
@@ -2406,6 +2527,43 @@ function openSeriesPicker(series, sourceUrl) {
   openModal(dialog);
   updateSeriesCount();
   list.querySelector(".series-row.on")?.scrollIntoView({ block: "center" });
+  if (options.autoExtract) runSeriesJob("extract").catch((error) => toast(error.message));
+}
+
+function selectedEpisodes() {
+  const series = state.picker?.series;
+  const episodes = series?.episodes || [];
+  return episodes.filter((ep) => state.picker.checked.has(ep.url));
+}
+
+async function createSeriesCollection(options = {}) {
+  const series = state.picker?.series;
+  const episodes = selectedEpisodes();
+  if (!episodes.length) {
+    toast("请先勾选要放进合集的分集");
+    return null;
+  }
+  const created = await api("/api/v1/collections/import", {
+    method: "POST",
+    body: JSON.stringify({
+      name: series.title || "合集",
+      author: series.author || "",
+      cover: series.cover || "",
+      items: episodes.map((ep) => ({
+        url: ep.url,
+        title: ep.title || ep.url,
+        author: ep.author || series.author || "",
+        cover: ep.cover || series.cover || "",
+        duration: Number(ep.duration) || 0,
+      })),
+    }),
+  });
+  await refreshCollections();
+  if (options.open) {
+    closeModal();
+    if (created?.id) await openCollection(created.id);
+  }
+  return created;
 }
 
 async function runSeriesJob(mode) {
@@ -2418,6 +2576,14 @@ async function runSeriesJob(mode) {
   if (urls.length > 200) {
     toast("一次最多处理 200 集");
     return;
+  }
+  if (mode === "extract" && urls.length > 1) {
+    try {
+      const created = await createSeriesCollection({ open: false });
+      if (created?.name) toast(`已放入合集「${created.name}」`);
+    } catch (error) {
+      toast(error.message);
+    }
   }
   if (urls.length === 1 && mode === "extract") {
     const url = urls[0];
@@ -2480,14 +2646,16 @@ async function runSeriesJob(mode) {
           }
         }
       }, signal);
-      toast("提取完成，点某一集的「打开」查看");
+      toast("提取完成");
     }
   } catch (error) {
     if (error.name === "AbortError") toast("已停止");
     else toast(error.message);
   } finally {
+    const closeAfter = mode === "extract" && urls.length > 1 && state.picker;
     if (state.picker) state.picker.running = false;
-    paintSeriesRunning();
+    if (closeAfter) closeModal();
+    else paintSeriesRunning();
   }
 }
 
@@ -2707,17 +2875,26 @@ const actions = {
   },
   "history-delete"(node) {
     const url = node.dataset.url;
-    state.selected.delete(url);
-    removeHistory([url]);
-    toast("已从最近移除");
+    if (!url) return;
+    if (!confirm("删除这个视频？本机的转写缓存和下载文件也会一起删除。")) return;
+    return forgetVideos([url]);
+  },
+  "history-select-all"() {
+    state.selected = new Set(loadHistory().map((item) => item.url).filter(Boolean));
+    paintSide();
+  },
+  "history-select-none"() {
+    state.selected = new Set();
+    paintSide();
+  },
+  "history-download-selected"() {
+    return downloadSelected([...state.selected]);
   },
   "history-delete-selected"() {
     const urls = [...state.selected];
     if (!urls.length) return;
-    state.selected.clear();
-    state.selecting = false;
-    removeHistory(urls);
-    toast(urls.length > 1 ? `已移除 ${urls.length} 条` : "已从最近移除");
+    if (!confirm(`删除这 ${urls.length} 个视频？本机的转写缓存和下载文件也会一起删除。`)) return;
+    return forgetVideos(urls);
   },
   "history-select-done"() {
     state.selecting = false;
@@ -2729,9 +2906,22 @@ const actions = {
   "copy-article"() { copyText(state.article || ""); },
   "save-article"() { downloadText(`${safeName(state.content?.title)}-文章.md`, state.article || "", "text/markdown"); },
   "sum-collection"() { summarizeCollection(); },
+  "toggle-col-list"() { setCollectionList(!state.collectionListOpen); },
   async "delete-collection"(node) {
-    if (!confirm("删除这个合集？视频缓存还会保留。")) return;
-    await api(`/api/v1/collections/${encodeURIComponent(node.dataset.id)}`, { method: "DELETE" });
+    if (!confirm("删除这个合集？其中的视频缓存和下载文件也会一起删除。")) return;
+    let data = null;
+    try {
+      data = await api(`/api/v1/collections/${encodeURIComponent(node.dataset.id)}`, { method: "DELETE" });
+    } catch (error) {
+      toast(`删除合集失败：${error.message}`);
+      return;
+    }
+    // 只有后端真正清掉缓存的地址才从「最近」里移除，仍被其它合集引用的不动。
+    const purged = (data?.purgedUrls || []).filter(Boolean);
+    if (purged.length) {
+      markForgotten(purged);
+      removeHistory(purged);
+    }
     state.collection = null;
     await refreshCollections();
     actions.home();

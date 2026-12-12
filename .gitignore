@@ -10,6 +10,7 @@ __pycache__/
 *.py[cod]
 static/downloads/
 static/shots/
+static/assets/
 data/
 
 # 虚拟环境与系统文件
