@@ -240,6 +240,15 @@ pub async fn purge_cached_video(state: &AppState, url: &str) {
         return;
     }
     let key = urlnorm::cache_key(&normalized);
+    // 与进行中的转写/下载串行，避免刚删完又被在途任务写回来。
+    // 只做有限等待：正在跑本地语音识别时不能让删除请求一直挂着。
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+    let content_lock = state.lock_for(&normalized).clone();
+    let video_lock = state.lock_for(&format!("{key}|download|video")).clone();
+    let audio_lock = state.lock_for(&format!("{key}|download|audio")).clone();
+    let _content_guard = tokio::time::timeout(WAIT, content_lock.lock()).await.ok();
+    let _video_guard = tokio::time::timeout(WAIT, video_lock.lock()).await.ok();
+    let _audio_guard = tokio::time::timeout(WAIT, audio_lock.lock()).await.ok();
     let mut cleared = std::collections::HashSet::new();
     for item in [normalized.as_str(), key.as_str()] {
         if item.is_empty() || !cleared.insert(item.to_string()) {
