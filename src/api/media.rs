@@ -22,6 +22,13 @@ use crate::sse;
 use crate::state::AppState;
 use crate::urlnorm;
 
+fn public_download(mut value: Value) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("path");
+    }
+    value
+}
+
 fn elapsed(t0: std::time::Instant) -> f64 {
     format!("{:.1}", t0.elapsed().as_secs_f64())
         .parse()
@@ -179,7 +186,7 @@ pub async fn download(
         }
         match result {
             Ok(v) => {
-                yield sse::event("result", v);
+                yield sse::event("result", public_download(v));
                 yield sse::event("done", json!({ "elapsed": elapsed(t0) }));
             }
             Err(exc) => {

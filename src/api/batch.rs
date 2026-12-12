@@ -1,4 +1,4 @@
-//! 选集与多链接：列出分集，并按顺序提取文字。
+//! 选集与多链接：列出分集，并按顺序提取文字或下载。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use crate::api::videos::canonical_url;
 use crate::domain::opts::clean_cookie;
 use crate::error::{AppError, AppResult};
 use crate::integrations::bilibili;
-use crate::services::{extractor, Progress};
+use crate::services::{downloader, extractor, Progress};
 use crate::sse;
 use crate::state::AppState;
 use crate::urlnorm;
@@ -313,6 +313,267 @@ pub async fn transcripts(
             "ok": ok,
             "failed": failed,
             "elapsed": elapsed(t0),
+        }));
+    };
+    Ok(sse_response(stream))
+}
+
+fn download_owner(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("static/downloads/")?;
+    let id = rest.split('/').next().unwrap_or("");
+    if id.is_empty() || id == "batches" || id.contains("..") {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+fn pack_dest(paths: &[String]) -> String {
+    let owners: Vec<&str> = paths.iter().filter_map(|path| download_owner(path)).collect();
+    if let Some(id) = owners.first() {
+        if owners.iter().all(|item| item == id) {
+            return format!("static/downloads/{id}/pack.zip");
+        }
+    }
+    format!(
+        "static/downloads/batches/{}.zip",
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn is_download_path(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    path.starts_with("static/downloads/")
+        && !path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+}
+
+const ZIP_PY: &str = r#"
+import json, sys, zipfile
+spec = json.load(sys.stdin)
+with zipfile.ZipFile(spec["dest"], "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+    used = set()
+    for item in spec["files"]:
+        name = item.get("name") or "video.mp4"
+        base, dot, ext = name.rpartition(".")
+        stem = base if dot else name
+        suffix = ("." + ext) if dot else ""
+        candidate = name
+        n = 2
+        while candidate in used:
+            candidate = f"{stem}_{n}{suffix}"
+            n += 1
+        used.add(candidate)
+        zf.write(item["path"], candidate)
+"#;
+
+async fn write_zip(dest: &str, files: &[(String, String)]) -> AppResult<i64> {
+    let root = std::env::current_dir().map_err(|err| AppError::Internal(err.to_string()))?;
+    let dest_abs = root.join(dest);
+    if let Some(parent) = dest_abs.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let _ = tokio::fs::remove_file(&dest_abs).await;
+    let mut payload = Vec::new();
+    for (path, name) in files {
+        if !is_download_path(path) {
+            continue;
+        }
+        payload.push(json!({
+            "path": root.join(path).to_string_lossy(),
+            "name": name,
+        }));
+    }
+    if payload.is_empty() {
+        return Err(AppError::ToolExecution("没有可以打包的文件".into()));
+    }
+    let spec = json!({ "dest": dest_abs.to_string_lossy(), "files": payload });
+    let mut child = tokio::process::Command::new("python3")
+        .arg("-c")
+        .arg(ZIP_PY)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| AppError::ToolExecution(format!("无法打包：{err}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        stdin
+            .write_all(spec.to_string().as_bytes())
+            .await
+            .map_err(|err| AppError::ToolExecution(format!("无法写入压缩包：{err}")))?;
+    }
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|err| AppError::ToolExecution(format!("打包失败：{err}")))?;
+    if !output.status.success() {
+        let detail: String = String::from_utf8_lossy(&output.stderr).chars().take(300).collect();
+        return Err(AppError::ToolExecution(if detail.is_empty() {
+            "打包失败".into()
+        } else {
+            detail
+        }));
+    }
+    let len = tokio::fs::metadata(&dest_abs).await?.len();
+    if len == 0 {
+        return Err(AppError::ToolExecution("压缩包是空的".into()));
+    }
+    Ok(len as i64)
+}
+
+/// POST /api/v1/videos/download-batch —— 按顺序下载，多于一个文件时再打包。
+pub async fn download_batch(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> AppResult<Response> {
+    let urls = take_urls(&body)?;
+    let kind = if body.get("kind").and_then(Value::as_str) == Some("audio") {
+        "audio"
+    } else {
+        "video"
+    };
+    let refresh = body
+        .get("refresh")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let archive_name = downloader::safe_name(
+        body.get("filename")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("选集"),
+        ".zip",
+    );
+    let stream = async_stream::stream! {
+        let t0 = std::time::Instant::now();
+        let total = urls.len();
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        let mut packed: Vec<(String, String)> = Vec::new();
+        for (index, url) in urls.iter().enumerate() {
+            let label = label_of(url);
+            yield sse::event("progress", json!({
+                "index": index,
+                "total": total,
+                "pct": overall_pct(index, total, 0),
+                "itemPct": 0,
+                "detail": "正在解析视频流…",
+                "message": format!("正在下载 {}/{} · {label}", index + 1, total),
+            }));
+            let (tx, mut rx) = mpsc::unbounded_channel::<(String, i64, String)>();
+            let http = state.http.clone();
+            let task_url = url.clone();
+            let task_kind = kind.to_string();
+            let lock_state = state.clone();
+            let lock_key = format!("{url}|download|{kind}");
+            let mut task = AbortOnDrop(tokio::spawn(async move {
+                let lock = lock_state.lock_for(&lock_key).clone();
+                let _guard = lock.lock().await;
+                downloader::prepare(&http, &task_url, &task_kind, refresh, Some(&tx)).await
+            }));
+            let mut open = true;
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    msg = rx.recv(), if open => {
+                        match msg {
+                            Some((stage, pct, detail)) => {
+                                yield sse::event("progress", json!({
+                                    "index": index,
+                                    "total": total,
+                                    "pct": overall_pct(index, total, pct),
+                                    "itemPct": pct,
+                                    "stage": stage,
+                                    "detail": detail,
+                                    "message": format!("正在下载 {}/{} · {label}", index + 1, total),
+                                }));
+                            }
+                            None => open = false,
+                        }
+                    }
+                    joined = &mut task.0 => {
+                        break match joined {
+                            Ok(value) => value,
+                            Err(_) => Err(AppError::Internal("下载已中断".into())),
+                        };
+                    }
+                }
+            };
+            match result {
+                Ok(file) => {
+                    ok += 1;
+                    let path = file.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+                    let filename = file.get("filename").and_then(Value::as_str).unwrap_or("").to_string();
+                    if is_download_path(&path) && !filename.is_empty() {
+                        packed.push((path, filename));
+                    }
+                    let mut public = file;
+                    if let Some(obj) = public.as_object_mut() {
+                        obj.remove("path");
+                    }
+                    if let Some(obj) = public.as_object_mut() {
+                        obj.insert("index".into(), json!(index));
+                        obj.insert("total".into(), json!(total));
+                        obj.insert("status".into(), json!("done"));
+                        obj.insert("sourceUrl".into(), json!(url));
+                    }
+                    yield sse::event("item", public);
+                }
+                Err(err) => {
+                    failed += 1;
+                    yield sse::event("item", json!({
+                        "index": index,
+                        "total": total,
+                        "status": "error",
+                        "url": url,
+                        "message": err.user_message(),
+                    }));
+                }
+            }
+        }
+        let mut archive = Value::Null;
+        if packed.len() >= 2 {
+            let dest = pack_dest(&packed.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>());
+            yield sse::event("progress", json!({
+                "index": total.saturating_sub(1),
+                "total": total,
+                "pct": 99,
+                "itemPct": 100,
+                "detail": "正在打包…",
+                "message": format!("正在把 {ok} 个文件打包…"),
+            }));
+            match write_zip(&dest, &packed).await {
+                Ok(size) => {
+                    archive = json!({
+                        "url": format!("/{dest}"),
+                        "filename": archive_name,
+                        "size": size,
+                        "count": packed.len(),
+                    });
+                    yield sse::event("archive", archive.clone());
+                }
+                Err(err) => {
+                    yield sse::event("progress", json!({
+                        "index": total.saturating_sub(1),
+                        "total": total,
+                        "pct": 100,
+                        "detail": err.user_message(),
+                        "message": format!("打包失败：{}。可以逐集点「保存」。", err.user_message()),
+                    }));
+                }
+            }
+        } else if packed.len() == 1 {
+            archive = json!({
+                "url": format!("/{}", packed[0].0),
+                "filename": packed[0].1,
+                "count": 1,
+            });
+            yield sse::event("archive", archive.clone());
+        }
+        yield sse::event("done", json!({
+            "ok": ok,
+            "failed": failed,
+            "elapsed": elapsed(t0),
+            "archive": archive,
         }));
     };
     Ok(sse_response(stream))

@@ -2316,7 +2316,7 @@ function setSeriesProgress(pct, message) {
 
 function paintSeriesRunning() {
   const running = !!state.picker?.running;
-  for (const id of ["series-extract", "series-all", "series-none"]) {
+  for (const id of ["series-extract", "series-download", "series-all", "series-none"]) {
     const node = $(id);
     if (node) node.disabled = running;
   }
@@ -2378,7 +2378,8 @@ function openSeriesPicker(series, sourceUrl) {
         h("span", { class: "ep-title", text: ep.title || ep.url }),
         meta),
       h("div", { class: "ep-actions" },
-        h("button", { type: "button", class: "text-btn", "data-act": "series-open", "data-url": ep.url, text: "打开" })),
+        h("button", { type: "button", class: "text-btn", "data-act": "series-open", "data-url": ep.url, text: "打开" }),
+        h("button", { type: "button", class: "text-btn", "data-act": "series-save", "data-url": ep.url, text: "保存" })),
     );
     list.append(row);
   });
@@ -2388,7 +2389,7 @@ function openSeriesPicker(series, sourceUrl) {
       h("div", { class: "dialog-head" },
         h("h3", { text: series.title || "选集" }),
         h("button", { class: "icon-btn", type: "button", "data-act": "close-modal", text: "×" })),
-      h("p", { class: "muted", text: `${episodes.length} 集${total ? ` · ${fmt(total)}` : ""}。勾选后可以一次提取这些视频的文字。` }),
+      h("p", { class: "muted", text: `${episodes.length} 集${total ? ` · ${fmt(total)}` : ""}。勾选后可以提取文字，或下载视频并打包。` }),
       h("div", { class: "series-tools" },
         h("button", { type: "button", id: "series-all", "data-act": "series-all", text: "全选" }),
         h("button", { type: "button", id: "series-none", "data-act": "series-none", text: "全不选" }),
@@ -2400,6 +2401,7 @@ function openSeriesPicker(series, sourceUrl) {
         h("p", { id: "series-status", class: "hint" })),
       h("div", { class: "series-actions" },
         h("button", { type: "button", id: "series-stop", class: "ghost", "data-act": "series-stop", hidden: "hidden", text: "停止" }),
+        h("button", { type: "button", id: "series-download", class: "ghost", "data-act": "series-download", text: "下载所选视频" }),
         h("button", { type: "button", id: "series-extract", class: "primary", "data-act": "series-extract", text: "提取所选文字" }))));
   openModal(dialog);
   updateSeriesCount();
@@ -2423,12 +2425,42 @@ async function runSeriesJob(mode) {
     openUrl(url, { refresh: state.ignoreCache });
     return;
   }
+  if (urls.length === 1 && mode === "download") {
+    toast("正在准备这一集，好了会直接保存", 20000);
+    startFileDownload("video", urls[0]);
+    return;
+  }
   state.picker.running = true;
   paintSeriesRunning();
-  setSeriesProgress(0, "开始提取…");
+  setSeriesProgress(0, mode === "download" ? "开始下载…" : "开始提取…");
   const signal = job("batch");
+  let archive = null;
   try {
-    {
+    if (mode === "download") {
+      await sse("/api/v1/videos/download-batch", {
+        urls,
+        kind: "video",
+        refresh: !!state.ignoreCache,
+        filename: state.picker.series.title || "选集",
+      }, (event, data) => {
+        if (event === "progress") {
+          setSeriesProgress(data.pct, data.message || data.detail || "");
+          if (Number.isInteger(data.index)) setEpStatus(data.index, data.detail || "下载中", "run");
+        } else if (event === "item") {
+          setEpStatus(
+            data.index,
+            data.status === "done" ? "已下载" : (data.message || "失败"),
+            data.status === "done" ? "ok" : "err",
+          );
+        } else if (event === "archive") {
+          archive = data;
+        }
+      }, signal);
+      if (archive?.url) {
+        triggerBrowserDownload(archive.url, archive.filename || "选集.zip");
+        toast(Number(archive.count) > 1 ? "压缩包已开始保存" : "视频已开始保存");
+      }
+    } else {
       await sse("/api/v1/videos/transcripts", { urls, refresh: !!state.ignoreCache }, (event, data) => {
         if (event === "progress") {
           setSeriesProgress(data.pct, data.message || "");
@@ -2535,6 +2567,7 @@ const actions = {
     updateSeriesCount();
   },
   "series-extract"() { return runSeriesJob("extract"); },
+  "series-download"() { return runSeriesJob("download"); },
   "series-stop"() { jobs.batch?.abort(); },
   "series-open"(node) {
     if (state.picker?.running) return;
@@ -2542,6 +2575,16 @@ const actions = {
     if (!url) return;
     closeModal();
     openUrl(url, { refresh: state.ignoreCache });
+  },
+  "series-save"(node) {
+    const url = node.dataset.url;
+    if (!url) return;
+    if (state.picker?.running) {
+      toast("正在批量处理，请先停止或等它完成");
+      return;
+    }
+    toast("正在准备这一集，好了会直接保存", 20000);
+    startFileDownload("video", url);
   },
   article() { runArticle(); },
   "edit-summary"() {
