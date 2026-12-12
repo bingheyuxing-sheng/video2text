@@ -28,6 +28,8 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
             "whisperCli": crate::services::asr::whisper_cli_path().is_some(),
         },
         "asrModelReady": crate::services::asr::find_ggml_model().is_some(),
+        "asrModel": crate::services::asr::asr_model_label(),
+        "asrGpu": crate::services::asr::whisper_cuda_ready(),
         "asrVadReady": crate::services::asr::find_vad_model().is_some(),
     }))
 }
