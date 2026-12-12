@@ -218,6 +218,9 @@ pub async fn import_items(
             "没有识别到要放进合集的视频链接".into(),
         ));
     }
+    // 同名合集只能被一个导入请求创建，避免并发导入各建一个同名合集。
+    let name_lock = state.lock_for(&format!("collection|{name}")).clone();
+    let _name_guard = name_lock.lock().await;
     let id = match repo::find_collection_by_name(&state.db, &name).await? {
         Some(id) => id,
         None => repo::create_collection(&state.db, &name)

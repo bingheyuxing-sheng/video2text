@@ -231,6 +231,85 @@ async fn collection_flow_matches_python_shape() {
     assert_eq!(after_delete.as_array().unwrap().len(), 2);
 }
 
+/// 从所有合集删除地址时，只刷新真正丢了条目的合集。
+#[tokio::test]
+async fn forgetting_a_url_only_touches_the_collections_that_hold_it() {
+    let (pool, _dir) = temp_pool().await;
+    let first = repositories::collection::create_collection(&pool, "合集一")
+        .await
+        .unwrap();
+    let second = repositories::collection::create_collection(&pool, "合集二")
+        .await
+        .unwrap();
+    let first_id = first["id"].as_str().unwrap();
+    let second_id = second["id"].as_str().unwrap();
+    repositories::collection::add_collection_item(
+        &pool,
+        first_id,
+        "https://b.com/u1",
+        "一",
+        "",
+        "",
+        0,
+    )
+    .await
+    .unwrap();
+    repositories::collection::add_collection_item(
+        &pool,
+        second_id,
+        "https://b.com/u2",
+        "二",
+        "",
+        "",
+        0,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE collections SET updated_at = ? WHERE id = ?")
+        .bind(1000.0)
+        .bind(first_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE collections SET updated_at = ? WHERE id = ?")
+        .bind(2000.0)
+        .bind(second_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let removed =
+        repositories::collection::remove_urls_everywhere(&pool, &["https://b.com/u1".to_string()])
+            .await
+            .unwrap();
+    assert_eq!(removed, 1);
+    let first_ts: f64 = sqlx::query_scalar("SELECT updated_at FROM collections WHERE id = ?")
+        .bind(first_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let second_ts: f64 = sqlx::query_scalar("SELECT updated_at FROM collections WHERE id = ?")
+        .bind(second_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(first_ts > 2000.0, "被删条目的合集应刷新时间");
+    assert_eq!(second_ts, 2000.0, "无关合集的时间不能被改写");
+
+    // 重复删除是幂等的
+    let again =
+        repositories::collection::remove_urls_everywhere(&pool, &["https://b.com/u1".to_string()])
+            .await
+            .unwrap();
+    assert_eq!(again, 0);
+
+    let used = repositories::collection::all_item_urls(&pool)
+        .await
+        .unwrap();
+    assert!(used.contains("https://b.com/u2"));
+    assert!(!used.contains("https://b.com/u1"));
+}
+
 /// 读取真实旧库副本，验证历史数据兼容。
 #[tokio::test]
 async fn legacy_db_readable() {

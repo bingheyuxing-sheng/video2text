@@ -21,6 +21,9 @@ use crate::integrations::UA;
 
 const MIN_VIDEO_BYTES: u64 = 30_000;
 
+/// CDP 请求 id → 等待响应的通道。
+type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>;
+
 #[derive(Debug, Clone)]
 pub struct Target {
     pub id: String,
@@ -337,8 +340,7 @@ async fn capture_media(aweme_id: &str) -> AppResult<Capture> {
             AppError::ToolExecution(format!("无法连接浏览器调试端口: {e}"))
         })?;
         let (mut write, mut read) = ws.split();
-        let pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let urls: Arc<Mutex<MediaHits>> = Arc::new(Mutex::new(MediaHits {
             video: Vec::new(),
             audio: Vec::new(),
@@ -399,7 +401,7 @@ async fn capture_media(aweme_id: &str) -> AppResult<Capture> {
             reply_rx
         };
 
-        let wait = |rx: oneshot::Receiver<Result<Value, String>>, id: i64, pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>| async move {
+        let wait = |rx: oneshot::Receiver<Result<Value, String>>, id: i64, pending: Pending| async move {
             match tokio::time::timeout(Duration::from_secs(30), rx).await {
                 Ok(Ok(Ok(value))) => Ok(value),
                 Ok(Ok(Err(message))) => Err(AppError::ToolExecution(message)),
@@ -541,11 +543,7 @@ async fn open_tab(http: &reqwest::Client, base: &str, blank: &str) -> AppResult<
     Ok(value)
 }
 
-fn handle_cdp_text(
-    text: &str,
-    pending: &Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>,
-    urls: &Arc<Mutex<MediaHits>>,
-) {
+fn handle_cdp_text(text: &str, pending: &Pending, urls: &Arc<Mutex<MediaHits>>) {
     let Ok(msg) = serde_json::from_str::<Value>(text) else {
         return;
     };
