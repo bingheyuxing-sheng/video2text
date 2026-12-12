@@ -2078,7 +2078,14 @@ function paintCollection() {
         "data-url": video.url,
         style: "text-align:left;border:0;background:transparent;padding:0",
       }, h("b", { text: video.title || video.url }), h("div", { class: "muted", text: `${video.author || ""} · ${video.status || "pending"}` })),
-      h("button", { class: "tool", type: "button", "data-act": "remove-item", "data-url": video.url, text: "移除" }),
+      h("button", {
+        class: "tool",
+        type: "button",
+        "data-act": "remove-item",
+        "data-url": video.url,
+        title: "只从合集移除，不删除本机缓存和下载文件",
+        text: "移除",
+      }),
     );
     list.append(row);
   }
