@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde_json::{json, Value};
+use url::Url;
 
 use crate::config::settings;
 use crate::error::{AppError, AppResult};
@@ -113,6 +114,43 @@ fn payload(cfg: &LlmConfig, messages: &[Value], stream: bool, temperature: f64) 
     p
 }
 
+/// 页面提交的模型地址必须是公网 https。与服务器 `.env` 里配置的地址相同则放行，
+/// 这样本机 Ollama 仍可以写在 OPENAI_BASE_URL 里。
+async fn guard_llm_target(endpoint_url: &str, override_ai: Option<&Value>) -> AppResult<()> {
+    let requested = override_ai
+        .and_then(|value| value.get("baseUrl"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let server = endpoint(&LlmConfig {
+        base_url: settings().openai_base_url.clone(),
+        api_key: String::new(),
+        model: String::new(),
+        free_fallback: false,
+    });
+    if same_http_target(endpoint_url, &server) {
+        return Ok(());
+    }
+    crate::netguard::ensure_public_https(endpoint_url).await?;
+    Ok(())
+}
+
+fn same_http_target(left: &str, right: &str) -> bool {
+    let Ok(left) = Url::parse(left) else {
+        return false;
+    };
+    let Ok(right) = Url::parse(right) else {
+        return false;
+    };
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+        && left.path().trim_end_matches('/') == right.path().trim_end_matches('/')
+}
+
 /// 流式对话：逐段产出文本，出错时返回 Llm 错误。
 /// 免费通道全局排队并保留最小请求间隔（对应 Python `_free_channel_lock`）。
 pub async fn stream_chat(
@@ -126,6 +164,7 @@ pub async fn stream_chat(
     let free = cfg.free_fallback;
     let http = state.http.clone();
     let url = endpoint(&cfg);
+    guard_llm_target(&url, override_ai.as_ref()).await?;
     let body = payload(&cfg, &messages, true, temperature);
     let api_key = cfg.api_key.clone();
     let free_lock = state.free_lock.clone();

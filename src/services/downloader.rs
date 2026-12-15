@@ -138,6 +138,7 @@ async fn download_file(
     path: &str,
     mut progress: impl FnMut(i64, i64) + Send,
 ) -> AppResult<i64> {
+    crate::netguard::ensure_public_http(url).await?;
     let resp = http
         .get(url)
         .header("referer", "https://www.bilibili.com")

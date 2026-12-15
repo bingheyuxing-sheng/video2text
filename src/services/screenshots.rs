@@ -105,6 +105,9 @@ async fn grab(
     path: &str,
     referer: Option<&str>,
 ) -> AppResult<()> {
+    if stream_url.contains("://") {
+        crate::netguard::ensure_public_http(stream_url).await?;
+    }
     let headers = referer.map(|referer| format!("Referer: {referer}\r\nUser-Agent: {UA}\r\n"));
     let ss = format!("{:.3}", timestamp.max(0.1));
     let mut command = tokio::process::Command::new("ffmpeg");

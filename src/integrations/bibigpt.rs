@@ -146,6 +146,7 @@ pub async fn fetch_subtitle_json(
     if subtitle_url.is_empty() {
         return Ok(Vec::new());
     }
+    crate::netguard::ensure_public_http(subtitle_url).await?;
     let resp = http
         .get(subtitle_url)
         .header("referer", "https://www.bilibili.com")
@@ -177,21 +178,24 @@ pub async fn fetch_subtitle_json(
     Ok(out)
 }
 
-const SHORT_HOSTS: &[&str] = &["b23.tv", "v.douyin.com", "vm.tiktok.com", "vt.tiktok.com"];
-
-/// 展开短链，失败时原样返回。
-pub async fn expand_url(http: &reqwest::Client, url: &str) -> String {
-    if !SHORT_HOSTS.iter().any(|host| url.contains(host)) {
+/// 展开短链，失败时原样返回。只跟随对应平台的域名，不跟随到内网。
+pub async fn expand_url(_http: &reqwest::Client, url: &str) -> String {
+    let Some(host) = crate::urlnorm::host_of(url) else {
         return url.to_string();
-    }
-    match http
-        .get(url)
-        .header("user-agent", UA)
-        .timeout(std::time::Duration::from_secs(4))
-        .send()
-        .await
+    };
+    let roots: &[&str] = if crate::urlnorm::host_is(&host, "b23.tv") {
+        &["b23.tv", "bilibili.com"]
+    } else if crate::urlnorm::host_is(&host, "douyin.com")
+        || crate::urlnorm::host_is(&host, "iesdouyin.com")
     {
-        Ok(resp) => resp.url().to_string(),
+        &["douyin.com", "iesdouyin.com"]
+    } else if crate::urlnorm::host_is(&host, "tiktok.com") {
+        &["tiktok.com"]
+    } else {
+        return url.to_string();
+    };
+    match crate::netguard::follow_platform(url, roots, UA).await {
+        Ok(expanded) => expanded,
         Err(_) => url.to_string(),
     }
 }

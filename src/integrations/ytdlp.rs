@@ -96,6 +96,7 @@ async fn cookie_file(cookie: &str, domain: &str, tmp: &str) -> AppResult<std::pa
 
 /// 解析链接信息（不下载）。
 pub async fn extract_info(url: &str, cookie: &str) -> AppResult<Value> {
+    crate::netguard::ensure_video_page(url)?;
     let mut args = base_args(url);
     args.push("--skip-download".into());
     args.push("-J".into());
@@ -225,6 +226,7 @@ async fn download_caption(url: &str, ext: &str) -> AppResult<Vec<Value>> {
     if url.is_empty() {
         return Ok(Vec::new());
     }
+    crate::netguard::ensure_public_http(url).await?;
     let client = reqwest::Client::builder()
         .user_agent(UA)
         .build()
@@ -246,6 +248,7 @@ async fn download_caption(url: &str, ext: &str) -> AppResult<Vec<Value>> {
 
 /// 下载最佳音轨到 tmp 目录，返回文件路径。
 pub async fn fetch_audio(url: &str, cookie: &str, tmp: &str) -> AppResult<String> {
+    crate::netguard::ensure_video_page(url)?;
     let mut args = base_args(url);
     args.push("-f".into());
     args.push("bestaudio/best".into());
@@ -280,6 +283,7 @@ pub async fn url_to_wav(
     referer: &str,
     extra_headers: &str,
 ) -> AppResult<()> {
+    crate::netguard::ensure_public_http(src_url).await?;
     let mut cmd = Command::new("ffmpeg");
     scratch_env(&mut cmd, &crate::util::scratch_dir());
     cmd.arg("-y")

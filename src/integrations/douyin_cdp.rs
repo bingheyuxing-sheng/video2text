@@ -40,14 +40,10 @@ pub async fn resolve_target(url: &str) -> AppResult<Target> {
     if let Some(target) = extract_target(url) {
         return Ok(target);
     }
-    let output = Command::new("curl")
-        .args(["-sIL", "-m", "20", "-A", UA, url])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .map_err(|e| AppError::ToolExecution(format!("无法展开抖音短链: {e}")))?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    extract_target(&text).ok_or_else(|| AppError::NotFound("解析不到作品 ID，链接可能失效".into()))
+    let expanded =
+        crate::netguard::follow_platform(url, &["douyin.com", "iesdouyin.com"], UA).await?;
+    extract_target(&expanded)
+        .ok_or_else(|| AppError::NotFound("解析不到作品 ID，链接可能失效".into()))
 }
 
 fn target_re() -> &'static regex::Regex {
@@ -646,6 +642,7 @@ async fn probe_codec(path: &str) -> String {
 }
 
 async fn download_one(http: &reqwest::Client, url: &str, path: &Path) -> AppResult<u64> {
+    crate::netguard::ensure_public_http(url).await?;
     let resp = http
         .get(url)
         .header("user-agent", UA)

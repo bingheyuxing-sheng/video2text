@@ -220,23 +220,52 @@ pub fn normalize_urls(raw: &str) -> Vec<String> {
     out
 }
 
-/// 平台识别，对应 `source_api.platform_of`。
+/// 取出主机名：去掉账号、端口和末尾点，并转成小写。
+pub fn host_of(url: &str) -> Option<String> {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.trim().trim_end_matches('.');
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// 主机名等于根域名，或是它的子域名。`notbilibili.com` 不会命中 `bilibili.com`。
+pub fn host_is(host: &str, root: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let root = root.trim().trim_end_matches('.').to_ascii_lowercase();
+    !root.is_empty() && (host == root || host.ends_with(&format!(".{root}")))
+}
+
+/// 平台识别。只看主机名后缀，避免 `bilibili.com.evil.example` 被当成哔哩哔哩。
 pub fn platform_of(url: &str) -> &'static str {
-    let lower = url.to_lowercase();
-    let host = lower
-        .split("://")
-        .nth(1)
-        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(rest))
-        .unwrap_or("");
-    if host.contains("bilibili.com") || host.contains("b23.tv") {
+    let Some(host) = host_of(url) else {
+        return "other";
+    };
+    if host_is(&host, "bilibili.com") || host_is(&host, "b23.tv") {
         "bilibili"
-    } else if host.contains("youtube.com") || host.contains("youtu.be") {
+    } else if host_is(&host, "youtube.com")
+        || host_is(&host, "youtu.be")
+        || host_is(&host, "youtube-nocookie.com")
+    {
         "youtube"
-    } else if host.contains("douyin.com") {
+    } else if host_is(&host, "douyin.com") || host_is(&host, "iesdouyin.com") {
         "douyin"
-    } else if host.contains("xiaohongshu.com") {
+    } else if host_is(&host, "xiaohongshu.com") {
         "xiaohongshu"
-    } else if host.contains("xiaoyuzhoufm.com") {
+    } else if host_is(&host, "xiaoyuzhoufm.com") {
         "podcast"
     } else {
         "other"
@@ -258,7 +287,7 @@ pub fn aweme_id_of(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bili_canonical, cache_key, normalize_urls, page_of};
+    use super::{bili_canonical, cache_key, host_is, normalize_urls, page_of, platform_of};
 
     #[test]
     fn page_one_collapses_to_the_bare_video() {
@@ -305,5 +334,39 @@ mod tests {
                 "https://www.bilibili.com/video/BV1xx411c7mD".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn lookalike_hosts_are_not_bilibili_or_douyin() {
+        assert_eq!(
+            platform_of("https://www.bilibili.com/video/BV1xx411c7mD"),
+            "bilibili"
+        );
+        assert_eq!(platform_of("https://b23.tv/abc"), "bilibili");
+        assert_eq!(platform_of("https://v.douyin.com/abc"), "douyin");
+        assert_eq!(
+            platform_of("https://www.iesdouyin.com/share/video/1"),
+            "douyin"
+        );
+        assert_eq!(
+            platform_of("https://www.bilibili.com:443/video/BV1"),
+            "bilibili"
+        );
+        assert_eq!(
+            platform_of("https://bilibili.com.evil.example/video/BV1xx411c7mD"),
+            "other"
+        );
+        assert_eq!(
+            platform_of("https://notbilibili.com/video/BV1xx411c7mD"),
+            "other"
+        );
+        assert_eq!(
+            platform_of("https://evil-douyin.com.attacker.test/video/1"),
+            "other"
+        );
+        assert_eq!(platform_of("https://127.0.0.1/bilibili.com"), "other");
+        assert!(host_is("www.bilibili.com", "bilibili.com"));
+        assert!(!host_is("notbilibili.com", "bilibili.com"));
+        assert!(!host_is("bilibili.com.evil.example", "bilibili.com"));
     }
 }

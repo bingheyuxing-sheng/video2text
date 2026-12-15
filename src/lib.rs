@@ -5,6 +5,7 @@ pub mod config;
 pub mod domain;
 pub mod error;
 pub mod integrations;
+pub mod netguard;
 pub mod repositories;
 pub mod services;
 pub mod sse;

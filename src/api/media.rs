@@ -341,6 +341,7 @@ async fn fetch_upstream(
     url: &str,
     range: Option<&axum::http::HeaderValue>,
 ) -> AppResult<reqwest::Response> {
+    crate::netguard::ensure_public_http(url).await?;
     let mut req = http
         .get(url)
         .header("referer", "https://www.douyin.com/")
