@@ -1,8 +1,9 @@
 /* ==========================================================================
    视频转文字 · 视觉层
-   方向：精密档案台（Industrial / archive console）
-   —— 暖纸底 + 发丝线 + 刻度尺 + 等宽数字 + 中文衬线标题。
-   —— 单一强调色（朱砂 --signal）只用于「动作」与「原位指示」。
+   方向：暖纸印刷物（DESIGN.md）
+   —— 骨色纸底 #f8f8f6，白卡片浮在上面，发丝边，几乎没有阴影。
+   —— 标题用衬线、字重 400；界面用无衬线，最重约 500。
+   —— 动作是墨色填充，不是色块。陶土橙 #d97757 只做小标记。
    —— 本文件只负责视觉与响应式；交互逻辑全部保留在 app.js。
    令牌命名沿用原有变量（--bg/--panel/--ink/--muted/--soft/--line/--accent…），
    确保任何未覆盖到的旧规则仍能取到合理值。
@@ -24,64 +25,61 @@
    1. 令牌
    -------------------------------------------------------------------------- */
 :root {
-  /* 表面：暖纸，而不是冷灰 */
-  --bg: #f2f0ea;
-  --panel: #fffefb;
-  --soft: #f6f4ee;          /* 次级填充 */
-  --soft-ink: #ebe7dd;      /* 选中态填充 */
-  --line: #e4e0d5;          /* 发丝线 */
-  --line-strong: #d2ccbc;
+  /* 表面：骨色纸，白卡片，石色嵌套 */
+  --bg: #f8f8f6;
+  --panel: #ffffff;
+  --soft: #efeeeb;
+  --soft-ink: #e7e6e1;
+  --line: #e7e6e1;
+  --line-strong: #b7b7b5;
 
-  /* 文字 */
-  --ink: #17181a;
-  --ink-soft: #3b3d41;
-  --muted: #6b6a62;         /* 正文次级：对 paper ≥4.6:1 */
-  --faint: #7a786e;         /* 占位符：≥4.5:1 */
+  /* 文字：墨、石墨、灰、卵石 */
+  --ink: #121212;
+  --ink-soft: #373734;
+  --muted: #7b7974;
+  --faint: #7b7974;
+  --pebble: #9c9a92;
 
-  /* 强调：全局唯一色相（朱砂橙） */
-  --signal: #c2410c;
-  --signal-deep: #9a3412;
-  --signal-wash: rgba(194, 65, 12, 0.1);
-  --accent: var(--ink);     /* 结构色（导航 / 填充块） */
-  --accent-hover: #2c2e32;
-  --link: var(--signal-deep);
+  /* 陶土只做标记。动作与链接走墨色。 */
+  --clay: #d97757;
+  --ink-wash: rgba(18, 18, 18, 0.06);
+  --accent: var(--ink);
+  --accent-hover: #373734;
+  --link: var(--ink-soft);
 
-  /* 状态 */
-  --green: #15603a;
-  --green-bg: #e8f3ec;
-  --amber: #8a4b0a;
-  --amber-bg: #fdf1de;
-  --red: #9f1239;
-  --red-bg: #fbe9ec;
+  /* 状态：暖色、低饱和，不进入品牌色 */
+  --green: #3d5c49;
+  --green-bg: #e7efe9;
+  --amber: #8a5a2b;
+  --amber-bg: #f6efe6;
+  --red: #8f3d3d;
+  --red-bg: #f6ecea;
 
-  /* 阴影：低模糊 + 短投射，工业感而非浮起感 */
-  --shadow-1: 0 1px 2px rgba(30, 27, 20, 0.06);
-  --shadow-2: 0 6px 18px -8px rgba(30, 27, 20, 0.22);
-  --shadow: 0 10px 30px -14px rgba(30, 27, 20, 0.24);
-  --shadow-3: 0 28px 64px -24px rgba(24, 22, 16, 0.34);
+  /* 阴影只在悬停或浮层上，而且很轻 */
+  --shadow-1: none;
+  --shadow-2: 0 4px 20px rgba(0, 0, 0, 0.04);
+  --shadow: 0 4px 24px rgba(0, 0, 0, 0.06);
+  --shadow-3: 0 4px 24px rgba(0, 0, 0, 0.1);
 
-  /* 网格 / 纹理 */
-  --grid: rgba(23, 24, 26, 0.032);
-  --tick: rgba(23, 24, 26, 0.16);
-
-  /* 排版 */
-  --font-sans: "PingFang SC", "HarmonyOS Sans SC", "Source Han Sans SC",
-    "Noto Sans CJK SC", "WenQuanYi Micro Hei", "Microsoft YaHei", sans-serif;
-  --font-serif: "Songti SC", "Source Han Serif SC", "Noto Serif CJK SC",
-    "Noto Serif SC", "Georgia", "SimSun", serif;
-  --font-mono: "JetBrains Mono", "IBM Plex Mono", "SF Mono", "SFMono-Regular",
+  /* 排版：衬线标题 + 无衬线界面。中文回落到系统宋黑。 */
+  --font-sans: Inter, "IBM Plex Sans", "PingFang SC", "HarmonyOS Sans SC",
+    "Source Han Sans SC", "Noto Sans CJK SC", "WenQuanYi Micro Hei",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --font-serif: "Source Serif 4", Charter, "Songti SC", "Source Han Serif SC",
+    "Noto Serif CJK SC", "Noto Serif SC", Georgia, "SimSun", serif;
+  --font-mono: "IBM Plex Mono", "JetBrains Mono", "SF Mono", "SFMono-Regular",
     "Roboto Mono", "Consolas", "Liberation Mono", monospace;
 
-  /* 尺度 */
+  /* 尺度：卡片 16，浮起卡片 24，控件 8 */
   --side: 232px;
   --doc: 460px;
-  --radius: 10px;
-  --radius-sm: 6px;
-  --radius-lg: 14px;
+  --radius: 16px;
+  --radius-sm: 8px;
+  --radius-lg: 24px;
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 16px;
-  --space-4: 24px;
+  --space-4: 32px;
   --space-5: 40px;
   --space-6: 64px;
 
@@ -101,7 +99,7 @@
 
   font-family: var(--font-sans);
   font-size: 14px;
-  line-height: 1.6;
+  line-height: 1.5;
   color: var(--ink);
 }
 
@@ -117,31 +115,20 @@ html, body {
 
 body {
   background-color: var(--bg);
-  /* 极淡工程网格：氛围层 1（不参与命中） */
-  background-image:
-    linear-gradient(to right, var(--grid) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
-  background-size: 32px 32px;
-  background-position: -1px -1px;
   color: var(--ink);
   -webkit-text-size-adjust: 100%;
-}
-
-/* 纸张颗粒：氛围层 2 */
-body::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  opacity: 0.035;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 
 button, input, textarea, select {
   font: inherit;
   color: inherit;
 }
+a {
+  color: var(--ink-soft);
+  text-underline-offset: 3px;
+  transition: color 0.2s ease;
+}
+a:hover { color: var(--ink); }
 button {
   cursor: pointer;
   /* app.js 的 spawnRipple 会给任意按钮注入 .ripple 绝对定位子元素，
@@ -156,7 +143,7 @@ button:disabled {
 [hidden] { display: none !important; }
 
 /* 数字与时间戳统一等宽，档案感的基础 */
-time, .ts, .pill, .ep-meta, .model-name, .progress {
+time, .ts, .pill, .ep-meta, .model-name, .progress, #series-count {
   font-variant-numeric: tabular-nums;
 }
 
@@ -164,7 +151,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
    3. 可访问性：焦点环（原先完全缺失）
    -------------------------------------------------------------------------- */
 :where(button, a, input, textarea, select, [tabindex]):focus-visible {
-  outline: 2px solid var(--signal);
+  outline: 2px solid var(--ink);
   outline-offset: 2px;
   border-radius: var(--radius-sm);
 }
@@ -210,7 +197,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
    5. 侧栏
    -------------------------------------------------------------------------- */
 .side {
-  background: var(--panel);
+  background: var(--bg);
   border-right: 1px solid var(--line);
   display: flex;
   flex-direction: column;
@@ -264,29 +251,40 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   letter-spacing: 0.14em;
 }
 
-/* 品牌：衬线中文 + 方形墨块，档案抬头感 */
+/* 品牌：衬线字，墨块上一个陶土点 */
 .brand {
   display: flex;
   align-items: center;
   gap: 9px;
   padding: 4px 42px 12px 4px;
   font-family: var(--font-serif);
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
+  font-size: 16px;
+  font-weight: 400;
+  letter-spacing: normal;
 }
 .logo {
+  position: relative;
   width: 26px;
   height: 26px;
-  border-radius: 4px;
+  border-radius: 8px;
   background: var(--ink);
-  color: var(--panel);
+  color: var(--bg);
   display: grid;
   place-items: center;
   font-family: var(--font-serif);
   font-size: 14px;
   line-height: 1;
   flex: none;
+}
+.logo::after {
+  content: "";
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--clay);
 }
 
 .side-scroll {
@@ -302,7 +300,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .side-label {
   margin: 16px 6px 6px;
   font-size: 11px;
-  letter-spacing: 0.16em;
+  letter-spacing: 0.04em;
   color: var(--muted);
   display: flex;
   justify-content: space-between;
@@ -317,17 +315,17 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   background: transparent;
 }
 
-/* 主入口按钮：墨块 + 字距，矩形而非药丸 */
+/* 主入口：墨色填充，暖纸色文字 */
 .nav-btn {
   width: 100%;
   text-align: left;
   background: var(--ink);
-  color: var(--panel);
+  color: var(--bg);
   border-radius: var(--radius-sm);
-  padding: 11px 12px;
-  font-weight: 600;
-  font-size: 13.5px;
-  letter-spacing: 0.06em;
+  padding: 8px 16px;
+  font-weight: 500;
+  font-size: 15px;
+  letter-spacing: normal;
 }
 .nav-btn:hover { background: var(--accent-hover); }
 .nav-btn.ghost {
@@ -358,10 +356,10 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   bottom: 7px;
   width: 2px;
   border-radius: 2px;
-  background: var(--signal);
+  background: var(--ink);
 }
 .side-item b {
-  font-weight: 600;
+  font-weight: 500;
   font-size: 13px;
   letter-spacing: 0.01em;
   overflow: hidden;
@@ -372,8 +370,8 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .side-item span, .muted {
   color: var(--muted);
   font-size: 12px;
-  font-family: var(--font-mono);
-  letter-spacing: 0.01em;
+  font-family: var(--font-sans);
+  letter-spacing: normal;
 }
 
 .side-row {
@@ -394,7 +392,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   bottom: 6px;
   width: 2px;
   border-radius: 2px;
-  background: var(--signal);
+  background: var(--ink);
 }
 .side-row .side-item { width: auto; flex: 1; min-width: 0; background: transparent; }
 .side-row .side-item::before { display: none; }
@@ -403,7 +401,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .side-row .side-item:hover { background: transparent; }
 
 .side-item .pin-mark {
-  color: var(--signal-deep);
+  color: var(--clay);
   margin-right: 4px;
   font-size: 10px;
   vertical-align: 1px;
@@ -432,7 +430,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   flex: 1;
   min-width: 0;
   margin: 4px 6px;
-  border: 1px solid var(--signal);
+  border: 1px solid var(--ink);
   border-radius: var(--radius-sm);
   padding: 6px 8px;
   background: var(--panel);
@@ -474,7 +472,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   margin: 0 6px 6px;
   font-size: 12px;
   color: var(--muted);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
 }
 .select-bar .text-btn {
   padding: 0;
@@ -485,7 +483,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   text-underline-offset: 3px;
   text-decoration-color: var(--line-strong);
 }
-.select-bar .text-btn:hover { text-decoration-color: var(--signal); }
+.select-bar .text-btn:hover { text-decoration-color: var(--ink); }
 .select-bar .text-btn.danger { color: var(--red); }
 .select-dot { color: var(--line-strong); }
 
@@ -501,7 +499,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .model-name {
   font-size: 11.5px;
   color: var(--muted);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -540,86 +538,47 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   padding: 48px 24px 88px;
   position: relative;
 }
-/* 底部一条淡发丝线：把「空白纸面」收住，避免首屏下半部分显得空洞 */
-.home::after {
-  content: "";
-  position: absolute;
-  left: 24px;
-  right: 24px;
-  bottom: 26px;
-  height: 1px;
-  pointer-events: none;
-  background: linear-gradient(90deg, var(--line-strong), transparent 65%);
-  opacity: 0.65;
-}
-
-/* 顶部刻度尺：纯装饰，工业化「图纸」暗示 */
-.home::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 0;
-  height: 14px;
-  pointer-events: none;
-  background-image:
-    repeating-linear-gradient(90deg, var(--tick) 0 1px, transparent 1px 40px),
-    repeating-linear-gradient(90deg, var(--tick) 0 1px, transparent 1px 8px);
-  background-repeat: repeat-x, repeat-x;
-  background-size: 40px 12px, 8px 5px;
-  background-position: left bottom, left bottom;
-  opacity: 0.7;
-  -webkit-mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
-  mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
-}
-
 .hero {
   width: min(720px, 100%);
   text-align: center;
 }
 
-/* 展示标题：中文衬线，负字距，行高收紧 */
+/* 展示标题：衬线 400，行高 1.2。陶土只落在一个词上。 */
 .hero h1 {
-  margin: 0 0 14px;
+  margin: 0 0 16px;
   font-family: var(--font-serif);
-  font-size: clamp(32px, 4.2vw, 54px);
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  line-height: 1.14;
+  font-size: 30px;
+  font-weight: 400;
+  letter-spacing: normal;
+  line-height: 1.2;
   color: var(--ink);
 }
-/* 关键词：朱砂 + 荧光笔式下划（不再用渐变文字） */
 .hero h1 em {
   font-style: normal;
-  color: var(--signal);
-  text-decoration: underline;
-  text-decoration-thickness: 5px;
-  text-decoration-color: rgba(194, 65, 12, 0.2);
-  text-underline-offset: 7px;
-  text-decoration-skip-ink: none;
+  color: var(--clay);
 }
 
 .lead {
-  margin: 0 auto 26px;
-  max-width: 46em; /* 桌面端整句一行放下，避免在「翻译」「多分集」中间断行 */
+  margin: 0 auto 28px;
+  max-width: 31em;
   color: var(--muted);
-  font-size: 14px;
-  line-height: 1.75;
-  letter-spacing: 0.01em;
-  text-wrap: pretty; /* 窄屏折行时避免末行只剩一两个字 */
+  font-size: 16px;
+  line-height: 1.5;
+  letter-spacing: normal;
+  text-wrap: pretty;
 }
 
-/* 录入台：白纸 + 发丝边框，聚焦时左缘亮起朱砂信号条 */
+/* 录入台：白卡片，24px 圆角。聚焦是纸色内圈 + 墨色外圈，没有色条。 */
 .composer {
   position: relative;
   display: flex;
   gap: 8px;
   align-items: flex-end;
   background: var(--panel);
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   padding: 8px 8px 8px 18px;
-  box-shadow: var(--shadow-2);
+  box-shadow: none;
   transition: border-color var(--dur-base) var(--ease-out),
     box-shadow var(--dur-base) var(--ease-out);
 }
@@ -631,7 +590,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   bottom: 12px;
   width: 3px;
   border-radius: 0 3px 3px 0;
-  background: var(--signal);
+  background: var(--ink);
   opacity: 0;
   transform: scaleY(0.15);
   transform-origin: center;
@@ -639,8 +598,8 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
     transform var(--dur-base) var(--ease-out);
 }
 .composer:focus-within {
-  border-color: var(--ink-soft);
-  box-shadow: var(--shadow), 0 0 0 3px var(--signal-wash);
+  border-color: var(--ink);
+  box-shadow: 0 0 0 3px var(--bg), 0 0 0 5px #121212;
 }
 .composer:focus-within::before {
   opacity: 1;
@@ -667,19 +626,19 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 }
 ::placeholder { color: var(--faint); opacity: 1; }
 
-/* 主操作：全局唯一朱砂填充 */
+/* 主操作：墨色填充，暖纸色文字 */
 .primary {
-  background: var(--signal);
-  color: #fff;
+  background: var(--ink);
+  color: var(--bg);
   border-radius: var(--radius-sm);
-  padding: 11px 18px;
-  font-weight: 600;
-  font-size: 13.5px;
-  letter-spacing: 0.08em;
+  padding: 8px 20px;
+  font-weight: 500;
+  font-size: 15px;
+  letter-spacing: normal;
   white-space: nowrap;
-  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.08);
+  box-shadow: none;
 }
-.primary:hover { background: var(--signal-deep); }
+.primary:hover { background: var(--ink-soft); }
 
 .dialog .checks { justify-content: flex-start; }
 .checks {
@@ -702,7 +661,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .checks input[type="checkbox"] {
   width: 14px;
   height: 14px;
-  accent-color: var(--signal);
+  accent-color: var(--ink);
   margin: 0;
   cursor: pointer;
   transition: transform 200ms var(--spring);
@@ -771,7 +730,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   aspect-ratio: 16 / 9;
   max-height: 42vh;
   position: relative;
-  box-shadow: var(--shadow-2);
+  box-shadow: none;
 }
 .player iframe,
 .player video,
@@ -787,10 +746,10 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .meta h2 {
   margin: 0 0 6px;
   font-family: var(--font-serif);
-  font-size: 18px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  line-height: 1.4;
+  font-size: 24px;
+  font-weight: 400;
+  letter-spacing: normal;
+  line-height: 1.33;
 }
 .meta-row {
   display: flex;
@@ -804,13 +763,13 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .avatar {
   width: 22px;
   height: 22px;
-  border-radius: 3px;
+  border-radius: 8px;
   background: var(--soft-ink);
   color: var(--ink-soft);
   display: grid;
   place-items: center;
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 500;
   flex: none;
 }
 .tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
@@ -859,7 +818,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .bubble.user {
   margin-left: auto;
   background: var(--ink);
-  color: var(--panel);
+  color: var(--bg);
   border-bottom-right-radius: 2px;
 }
 .bubble.assistant {
@@ -868,7 +827,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   border-bottom-left-radius: 2px;
 }
 .bubble .ts { color: var(--link); }
-.bubble.user .ts { color: #f0b39a; }
+.bubble.user .ts { color: #e7e6e1; }
 
 .hint { color: var(--muted); font-size: 12.5px; margin: 8px 4px; }
 .suggest {
@@ -880,7 +839,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .chip {
   border: 1px solid var(--line);
   background: var(--panel);
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   padding: 5px 10px;
   font-size: 12px;
   color: var(--ink-soft);
@@ -913,14 +872,14 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   height: 34px;
   border: 0;
   border-radius: var(--radius-sm);
-  background: var(--signal);
-  color: #fff;
+  background: var(--ink);
+  color: var(--bg);
   font-size: 15px;
   flex: none;
   display: grid;
   place-items: center;
 }
-.send:hover { background: var(--signal-deep); }
+.send:hover { background: var(--ink-soft); }
 
 /* --------------------------------------------------------------------------
    8. 文稿栏
@@ -971,7 +930,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   letter-spacing: 0.01em;
   transition: color var(--dur-fast) ease;
 }
-.tab.on, .tab.hot { color: var(--panel); font-weight: 600; }
+.tab.on, .tab.hot { color: var(--bg); font-weight: 500; }
 .tab:not(.on):hover { color: var(--ink); background: var(--soft); }
 
 .tab-indicator {
@@ -1012,7 +971,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   color: var(--ink-soft);
   font-size: 12.5px;
 }
-.tool.on { background: var(--soft-ink); font-weight: 600; color: var(--ink); }
+.tool.on { background: var(--soft-ink); font-weight: 500; color: var(--ink); }
 .tool svg { display: block; }
 
 .pill {
@@ -1021,13 +980,13 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   padding: 3px 7px;
   background: var(--soft);
   color: var(--muted);
-  font-family: var(--font-mono);
-  letter-spacing: 0.02em;
+  font-family: var(--font-sans);
+  letter-spacing: normal;
   border: 1px solid transparent;
 }
-.pill.run { background: var(--amber-bg); color: var(--amber); border-color: rgba(138, 75, 10, 0.18); }
-.pill.ok { background: var(--green-bg); color: var(--green); border-color: rgba(21, 96, 58, 0.18); }
-.pill.err { background: var(--red-bg); color: var(--red); border-color: rgba(159, 18, 57, 0.18); }
+.pill.run { background: var(--amber-bg); color: var(--amber); border-color: rgba(138, 90, 43, 0.22); }
+.pill.ok { background: var(--green-bg); color: var(--green); border-color: rgba(61, 92, 73, 0.22); }
+.pill.err { background: var(--red-bg); color: var(--red); border-color: rgba(143, 61, 61, 0.22); }
 
 .doc-body {
   flex: 1;
@@ -1046,17 +1005,17 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .doc-body h3 {
   margin: 22px 0 9px;
   font-family: var(--font-serif);
-  font-size: 16px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  line-height: 1.45;
+  font-size: 20px;
+  font-weight: 400;
+  letter-spacing: normal;
+  line-height: 1.33;
 }
 .doc-body h4 {
   margin: 16px 0 6px;
-  font-size: 13.5px;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 500;
   color: var(--ink-soft);
-  letter-spacing: 0.02em;
+  letter-spacing: normal;
 }
 .doc-body p, .doc-body li {
   line-height: 1.8;
@@ -1086,7 +1045,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .doc-body li { margin: 5px 0; }
 .doc-body strong { color: var(--ink); font-weight: 600; }
 
-/* 时间戳：等宽 + 下划，颜色收进朱砂色族；内边距补足命中区 */
+/* 时间戳：当作正文链接，石墨到墨色，不用彩色 */
 .ts {
   border: 0;
   background: transparent;
@@ -1098,14 +1057,14 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   font-size: 0.92em;
   font-variant-numeric: tabular-nums;
   text-decoration: underline;
-  text-decoration-color: rgba(154, 52, 18, 0.28);
+  text-decoration-color: var(--line-strong);
   text-underline-offset: 2px;
-  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+  transition: background 0.2s ease, color 0.2s ease;
 }
 .ts:hover {
-  color: var(--signal);
-  background: var(--signal-wash);
-  text-decoration-color: var(--signal);
+  color: var(--ink);
+  background: var(--ink-wash);
+  text-decoration-color: var(--ink);
 }
 
 .editor {
@@ -1120,7 +1079,10 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   background: var(--panel);
   font-size: 13.5px;
 }
-.editor:focus { border-color: var(--line-strong); box-shadow: 0 0 0 3px var(--signal-wash); }
+.editor:focus {
+  border-color: var(--ink);
+  box-shadow: 0 0 0 3px var(--panel), 0 0 0 5px #121212;
+}
 .row-actions { display: flex; gap: 8px; margin: 8px 0 12px; flex-wrap: wrap; }
 
 .script-head, .panel-head {
@@ -1142,7 +1104,11 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   font-size: 12.5px;
   transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease;
 }
-.search:focus { background: var(--panel); border-color: var(--line-strong); }
+.search:focus {
+  background: var(--panel);
+  border-color: var(--ink);
+  box-shadow: 0 0 0 3px var(--panel), 0 0 0 5px #121212;
+}
 
 /* 逐句行：等宽时间列 + 悬停左侧信号条 */
 .line, .chapter, .shot, .hl {
@@ -1170,7 +1136,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   bottom: 6px;
   width: 2px;
   border-radius: 2px;
-  background: var(--signal);
+  background: var(--ink);
 }
 .line time, .chapter time, .hl time, .shot time {
   color: var(--muted);
@@ -1193,7 +1159,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   cursor: pointer;
   transition: background var(--dur-fast) ease;
 }
-.chapter b, .hl b { display: block; margin-bottom: 4px; font-weight: 600; }
+.chapter b, .hl b { display: block; margin-bottom: 4px; font-weight: 500; }
 
 .shots { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .shot {
@@ -1232,8 +1198,8 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   color: var(--ink);
   margin-bottom: 6px;
   font-family: var(--font-serif);
-  font-size: 15px;
-  font-weight: 600;
+  font-size: 16px;
+  font-weight: 400;
 }
 
 .seg {
@@ -1250,7 +1216,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   font-size: 12px;
   color: var(--ink-soft);
 }
-.seg button.on { background: var(--ink); color: var(--panel); }
+.seg button.on { background: var(--ink); color: var(--bg); }
 .seg button:not(.on):hover { background: var(--soft-ink); color: var(--ink); }
 
 /* --------------------------------------------------------------------------
@@ -1258,16 +1224,18 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
    -------------------------------------------------------------------------- */
 .collection { height: 100%; overflow: auto; padding: 24px 28px 56px; }
 .collection h2 {
-  margin: 0 0 6px;
+  margin: 0 0 8px;
   font-family: var(--font-serif);
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-weight: 400;
+  font-size: 30px;
+  line-height: 1.2;
+  letter-spacing: normal;
 }
 .item-list { display: flex; flex-direction: column; gap: 8px; margin: 0; }
 .fold {
   margin: 14px 0 4px;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius);
   background: var(--panel, #fff);
   overflow: hidden;
 }
@@ -1279,9 +1247,9 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   gap: 12px;
   padding: 12px 14px;
   border: 0;
-  background: var(--soft, #f6f7f9);
+  background: var(--soft);
   text-align: left;
-  font-weight: 650;
+  font-weight: 500;
 }
 .fold-mark { color: var(--muted); font-size: 12px; font-weight: 500; }
 .fold-body {
@@ -1308,7 +1276,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   width: 120px;
   height: 68px;
   object-fit: cover;
-  border-radius: 3px;
+  border-radius: 8px;
   background: var(--soft);
 }
 
@@ -1375,9 +1343,9 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   max-height: min(82vh, 820px);
   overflow: auto;
   background: var(--panel);
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  padding: 18px 20px 22px;
+  padding: 32px;
   box-shadow: var(--shadow-3);
 }
 .dialog.narrow { width: min(460px, 100%); }
@@ -1391,8 +1359,10 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 }
 .dialog-head h3 {
   font-family: var(--font-serif);
-  font-weight: 600;
-  letter-spacing: 0.01em;
+  font-weight: 400;
+  font-size: 24px;
+  line-height: 1.33;
+  letter-spacing: normal;
 }
 
 /* 思维导图：树形连接线 */
@@ -1408,13 +1378,13 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .mind-root {
   display: inline-block;
   background: var(--ink);
-  color: var(--panel);
+  color: var(--bg);
   border-color: var(--ink);
-  font-weight: 600;
+  font-weight: 400;
   font-family: var(--font-serif);
-  letter-spacing: 0.04em;
+  letter-spacing: normal;
 }
-.mind-sec { margin-left: 26px; font-weight: 600; border-left: 2px solid var(--signal); }
+.mind-sec { margin-left: 26px; font-weight: 500; border-left: 2px solid var(--ink); }
 .mind-leaf { margin-left: 54px; font-weight: 400; color: var(--ink-soft); }
 
 .field {
@@ -1440,18 +1410,20 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .field textarea:focus,
 .field select:focus,
 .inline-create input:focus {
-  border-color: var(--signal);
+  border-color: var(--ink);
   outline: none;
+  box-shadow: 0 0 0 3px var(--panel), 0 0 0 5px #121212;
 }
 
 .side-label .text-btn {
   background: var(--ink);
-  color: var(--panel);
+  color: var(--bg);
   border-radius: var(--radius-sm);
   padding: 4px 10px;
   font-size: 11px;
   line-height: 1.6;
-  letter-spacing: 0.08em;
+  letter-spacing: normal;
+  font-weight: 500;
 }
 .side-label .text-btn:hover { background: var(--accent-hover); }
 
@@ -1472,7 +1444,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   bottom: 24px;
   transform: translateX(-50%);
   background: var(--ink);
-  color: var(--panel);
+  color: var(--bg);
   border-radius: var(--radius-sm);
   padding: 10px 14px;
   display: flex;
@@ -1483,7 +1455,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   font-size: 13px;
   letter-spacing: 0.02em;
 }
-.toast a { color: #ffb59a; text-underline-offset: 3px; }
+.toast a { color: #e7e6e1; text-underline-offset: 3px; }
 
 .err {
   background: var(--red-bg);
@@ -1496,7 +1468,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   line-height: 1.7;
 }
 
-/* 进度：细线 + 朱砂填充，刻度感 */
+/* 进度：细墨线 */
 .progress {
   height: 4px;
   background: var(--soft-ink);
@@ -1507,7 +1479,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .progress span {
   display: block;
   height: 100%;
-  background: var(--signal);
+  background: var(--ink);
   transition: width 0.25s ease;
 }
 .progress.indet span {
@@ -1568,19 +1540,19 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
     border-color: var(--line-strong);
   }
 
-  /* 主操作：抬起来并轻微放大，像一颗被手指按住再松开的实体键 */
+  /* 主操作：抬起来并轻微放大 */
   .primary:hover,
   .send:hover {
     transform: translateY(-2px) scale(1.03);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22),
-      0 8px 18px -8px rgba(194, 65, 12, 0.55);
+      0 8px 18px -8px rgba(18, 18, 18, 0.35);
   }
   .primary:active,
   .send:active {
     box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.22);
   }
 
-  /* 导航块：向右轻推，左缘亮起朱砂条 */
+  /* 导航块：向右轻推 */
   .nav-btn:hover { transform: translateX(2px); }
 
   /* 收起 / 复原按钮：朝它将要收拢的方向挪一下 */
@@ -1670,7 +1642,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   bottom: 7px;
   width: 2px;
   border-radius: 2px;
-  background: var(--signal);
+  background: var(--ink);
   transform: scaleY(0);
   transform-origin: center;
   opacity: 0;
@@ -1760,9 +1732,9 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 .progress.indet span {
   background-image: linear-gradient(
     90deg,
-    var(--signal) 0%,
-    #e8703a 45%,
-    var(--signal) 100%
+    var(--ink) 0%,
+    #5c5b57 45%,
+    var(--ink) 100%
   );
   background-size: 220% 100%;
   animation: bar-sheen 1.5s linear infinite;
@@ -1822,11 +1794,10 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   .side-foot { padding-top: 8px; margin-top: 6px; }
   .side-more { opacity: 1; }
 
-  .hero h1 { font-size: clamp(28px, 7.2vw, 38px); }
-  .lead { font-size: 13px; margin-bottom: 20px; }
+  .hero h1 { font-size: 28px; }
+  .lead { font-size: 15px; margin-bottom: 20px; }
 
   .home { padding: 28px 18px 56px; place-items: start center; }
-  .home::before { opacity: 0.45; }
 
   .shots { grid-template-columns: 1fr; }
   .collection { padding: 18px 16px 48px; }
@@ -1900,9 +1871,9 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 /* 高对比度偏好：加粗发丝线，保证边界可见 */
 @media (prefers-contrast: more) {
   :root {
-    --line: #c9c3b3;
-    --line-strong: #a9a294;
-    --muted: #52514a;
+    --line: #b7b7b5;
+    --line-strong: #5c5b57;
+    --muted: #373734;
   }
 }
 
@@ -1920,10 +1891,11 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 }
 .series-dialog h3 {
   margin: 0;
-  font-size: 17px;
+  font-size: 24px;
   font-family: var(--font-serif);
-  font-weight: 600;
-  letter-spacing: 0.01em;
+  font-weight: 400;
+  line-height: 1.33;
+  letter-spacing: normal;
 }
 .series-head, .series-foot { padding: 16px 18px 12px; flex: none; }
 .series-head .muted { margin: 8px 0 0; }
@@ -1936,14 +1908,14 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   border: 0;
   text-decoration: underline;
   text-underline-offset: 3px;
-  text-decoration-color: rgba(154, 52, 18, 0.3);
+  text-decoration-color: var(--line-strong);
 }
 .series-list { flex: 1; overflow: auto; min-height: 0; }
 .series-section {
   padding: 12px 18px 4px;
   color: var(--muted);
   font-size: 11px;
-  letter-spacing: 0.14em;
+  letter-spacing: normal;
 }
 .series-row {
   display: grid;
@@ -1955,7 +1927,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   transition: background var(--dur-fast) ease;
 }
 .series-row.on { background: var(--soft-ink); }
-.ep-check { width: 16px; height: 16px; margin: 0; accent-color: var(--signal); }
+.ep-check { width: 16px; height: 16px; margin: 0; accent-color: var(--ink); }
 .ep-label { display: flex; flex-direction: column; min-width: 0; cursor: pointer; gap: 2px; }
 .ep-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
 .ep-meta {
@@ -1986,6 +1958,7 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
 }
 .series-actions .ghost:hover { background: var(--soft-ink); }
 .series-progress .hint { margin: 0 0 8px; min-height: 1.2em; }
+.series-progress .hint:empty { display: none; margin: 0; min-height: 0; }
 
 /* 打印：只留文稿正文 */
 @media print {
@@ -1993,4 +1966,38 @@ time, .ts, .pill, .ep-meta, .model-name, .progress {
   body::before, .side, .stage, .tabs, .tools, .doc-toggle { display: none !important; }
   .app, .workspace, .doc { display: block; height: auto; border: 0; box-shadow: none; }
   .doc-body { overflow: visible; padding: 0; }
+  }
+
+.gate {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 32px 16px;
 }
+.gate-card {
+  width: min(420px, 100%);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-2);
+  padding: 32px;
+  display: grid;
+  gap: 12px;
+}
+.gate-card h1 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-weight: 400;
+  font-size: 30px;
+  line-height: 1.2;
+}
+.gate-card p { margin: 0; }
+.gate-card label { font-size: 13px; }
+.gate-card input {
+  width: 100%;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--soft);
+  padding: 10px 12px;
+}
+.gate-error { color: var(--red); font-size: 13px; }
