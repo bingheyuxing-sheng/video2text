@@ -11,19 +11,44 @@ fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-/// 合集列表（含 itemCount/readyCount），等价于 `store.list_collections`。
+/// 合集列表（含 itemCount/readyCount）。管理页要看全部空间，不过滤 owner。
 pub async fn list_collections(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
-    let rows = sqlx::query(
+    list_collections_where(pool, "", false).await
+}
+
+/// 某一台浏览器自己的合集。
+pub async fn list_collections_for(pool: &SqlitePool, owner: &str) -> Result<Value, sqlx::Error> {
+    list_collections_where(pool, owner, true).await
+}
+
+async fn list_collections_where(
+    pool: &SqlitePool,
+    owner: &str,
+    filter_owner: bool,
+) -> Result<Value, sqlx::Error> {
+    let sql = if filter_owner {
+        "SELECT c.id, c.name, c.summary, c.created_at, c.updated_at,
+                COUNT(i.url) AS item_count,
+                COALESCE(SUM(CASE WHEN i.status = 'ready' THEN 1 ELSE 0 END), 0) AS ready_count
+         FROM collections c
+         LEFT JOIN collection_items i ON i.collection_id = c.id
+         WHERE c.owner = ?
+         GROUP BY c.id
+         ORDER BY c.updated_at DESC"
+    } else {
         "SELECT c.id, c.name, c.summary, c.created_at, c.updated_at,
                 COUNT(i.url) AS item_count,
                 COALESCE(SUM(CASE WHEN i.status = 'ready' THEN 1 ELSE 0 END), 0) AS ready_count
          FROM collections c
          LEFT JOIN collection_items i ON i.collection_id = c.id
          GROUP BY c.id
-         ORDER BY c.updated_at DESC",
-    )
-    .fetch_all(pool)
-    .await?;
+         ORDER BY c.updated_at DESC"
+    };
+    let mut query = sqlx::query(sql);
+    if filter_owner {
+        query = query.bind(owner);
+    }
+    let rows = query.fetch_all(pool).await?;
     let out: Vec<Value> = rows
         .iter()
         .map(|r| {
@@ -41,8 +66,37 @@ pub async fn list_collections(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
     Ok(Value::Array(out))
 }
 
-/// 创建合集，等价于 `store.create_collection`。
-pub async fn create_collection(pool: &SqlitePool, name: &str) -> Result<Value, sqlx::Error> {
+/// 管理页用的合集条目，不含总结正文。
+pub async fn list_item_briefs(pool: &SqlitePool) -> Result<Vec<Value>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT collection_id, url, title, author FROM collection_items ORDER BY added_at DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let title: String = row
+            .try_get::<Option<String>, _>("title")?
+            .unwrap_or_default();
+        let author: String = row
+            .try_get::<Option<String>, _>("author")?
+            .unwrap_or_default();
+        out.push(json!({
+            "collectionId": row.try_get::<String, _>("collection_id")?,
+            "url": row.try_get::<String, _>("url")?,
+            "title": truncate_chars(&title, 80),
+            "author": truncate_chars(&author, 40),
+        }));
+    }
+    Ok(out)
+}
+
+/// 创建合集。`owner` 是浏览器空间，不同空间可以有同名合集。
+pub async fn create_collection(
+    pool: &SqlitePool,
+    name: &str,
+    owner: &str,
+) -> Result<Value, sqlx::Error> {
     let now = now_ts();
     let name = truncate_chars(name.trim(), 80);
     let name = if name.is_empty() {
@@ -51,33 +105,111 @@ pub async fn create_collection(pool: &SqlitePool, name: &str) -> Result<Value, s
         name
     };
     let id = short_id();
-    sqlx::query("INSERT INTO collections(id, name, created_at, updated_at) VALUES(?, ?, ?, ?)")
-        .bind(&id)
-        .bind(&name)
-        .bind(now)
-        .bind(now)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "INSERT INTO collections(id, name, owner, created_at, updated_at) VALUES(?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&name)
+    .bind(owner)
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await?;
     Ok(json!({
         "id": id, "name": name, "summary": "", "createdAt": now, "updatedAt": now,
     }))
 }
 
-/// 按名称找最近的合集，便于把同一选集再次放进同一个合集。
+/// 按名称找这个空间里最近的合集，避免把选集写进别人的同名合集。
 pub async fn find_collection_by_name(
     pool: &SqlitePool,
     name: &str,
+    owner: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     let name = truncate_chars(name.trim(), 80);
     if name.is_empty() {
         return Ok(None);
     }
-    let row =
-        sqlx::query("SELECT id FROM collections WHERE name = ? ORDER BY updated_at DESC LIMIT 1")
-            .bind(name)
-            .fetch_optional(pool)
-            .await?;
+    let row = sqlx::query(
+        "SELECT id FROM collections WHERE name = ? AND owner = ? ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(name)
+    .bind(owner)
+    .fetch_optional(pool)
+    .await?;
     Ok(row.map(|r| r.get::<String, _>("id")))
+}
+
+/// 合集属于哪台浏览器。不存在时返回 None。
+pub async fn owner_of(pool: &SqlitePool, id: &str) -> Result<Option<String>, sqlx::Error> {
+    let row = sqlx::query("SELECT owner FROM collections WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|r| r.get::<String, _>("owner")))
+}
+
+/// 升级前就存在、还没有 owner 的合集，先收进一个谁的 cookie 都对不上的空间。
+/// 管理口令登录后由 `claim_legacy` 交回当时那台浏览器。已经收过就不动。
+pub async fn park_legacy(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let parked: Option<String> =
+        sqlx::query_scalar("SELECT value FROM app_meta WHERE key = 'legacy_owner'")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if parked.is_some() {
+        tx.commit().await?;
+        return Ok(());
+    }
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM collections WHERE owner = ''")
+        .fetch_one(&mut *tx)
+        .await?;
+    if pending == 0 {
+        tx.commit().await?;
+        return Ok(());
+    }
+    let id = crate::util::random_hex(32);
+    sqlx::query("UPDATE collections SET owner = ? WHERE owner = ''")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO app_meta(key, value) VALUES('legacy_owner', ?)")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 把升级前的合集交给这台浏览器。没有待认领数据时返回 0。
+pub async fn claim_legacy(pool: &SqlitePool, owner: &str) -> Result<u64, sqlx::Error> {
+    if owner.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = pool.begin().await?;
+    let legacy: Option<String> =
+        sqlx::query_scalar("SELECT value FROM app_meta WHERE key = 'legacy_owner'")
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(legacy) = legacy else {
+        tx.commit().await?;
+        return Ok(0);
+    };
+    if legacy == owner {
+        tx.commit().await?;
+        return Ok(0);
+    }
+    let moved = sqlx::query("UPDATE collections SET owner = ? WHERE owner = ?")
+        .bind(owner)
+        .bind(&legacy)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    sqlx::query("DELETE FROM app_meta WHERE key = 'legacy_owner'")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(moved)
 }
 
 /// 删除合集及其条目，等价于 `store.delete_collection`。

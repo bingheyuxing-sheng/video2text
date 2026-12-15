@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path as AxPath, State};
+use axum::extract::{Extension, Path as AxPath, State};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
+use crate::api::space::SpaceId;
 use crate::api::videos::canonical_url;
 use crate::domain::opts::{
     clean_ai, clean_cookie, clean_language, clean_messages, default_summary_options,
@@ -39,16 +40,28 @@ fn sse_response(
         .into_response()
 }
 
+/// 合集不属于这台浏览器时按不存在处理，避免顺着 ID 探测别人的空间。
+async fn ensure_owner(state: &Arc<AppState>, id: &str, space: &str) -> AppResult<()> {
+    match repo::owner_of(&state.db, id).await? {
+        Some(owner) if owner == space => Ok(()),
+        _ => Err(AppError::NotFound("合集不存在".into())),
+    }
+}
+
 /// GET /api/v1/collections
-pub async fn list(State(state): State<Arc<AppState>>) -> AppResult<Json<Value>> {
-    Ok(Json(
-        json!({ "collections": repo::list_collections(&state.db).await? }),
-    ))
+pub async fn list(
+    State(state): State<Arc<AppState>>,
+    Extension(space): Extension<SpaceId>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(json!({
+        "collections": repo::list_collections_for(&state.db, space.as_str()).await?,
+    })))
 }
 
 /// POST /api/v1/collections
 pub async fn create(
     State(state): State<Arc<AppState>>,
+    Extension(space): Extension<SpaceId>,
     Json(body): Json<Value>,
 ) -> AppResult<Response> {
     let name = body
@@ -60,15 +73,17 @@ pub async fn create(
     if name.is_empty() {
         return Err(AppError::InvalidInput("请输入合集名称".into()));
     }
-    let created = repo::create_collection(&state.db, &name).await?;
+    let created = repo::create_collection(&state.db, &name, space.as_str()).await?;
     Ok(Json(created).into_response())
 }
 
 /// GET /api/v1/collections/{id}
 pub async fn get_one(
     State(state): State<Arc<AppState>>,
+    Extension(space): Extension<SpaceId>,
     AxPath(id): AxPath<String>,
 ) -> AppResult<Response> {
+    ensure_owner(&state, &id, space.as_str()).await?;
     match repo::get_collection(&state.db, &id).await? {
         Some(c) => Ok(Json(c).into_response()),
         None => Err(AppError::NotFound("合集不存在".into())),
@@ -80,8 +95,10 @@ pub async fn get_one(
 /// 合集里的视频不再被其它合集引用时，一并清掉转写缓存和本机下载文件。
 pub async fn delete(
     State(state): State<Arc<AppState>>,
+    Extension(space): Extension<SpaceId>,
     AxPath(id): AxPath<String>,
 ) -> AppResult<Json<Value>> {
+    ensure_owner(&state, &id, space.as_str()).await?;
     let urls = repo::get_collection(&state.db, &id)
         .await?
         .and_then(|c| c.get("items").and_then(Value::as_array).cloned())
@@ -142,6 +159,7 @@ async fn item_meta(state: &Arc<AppState>, url: &str, cookie: &str) -> Value {
 /// POST /api/v1/collections/import —— 用选集名称建合集，并把所选分集放进去。
 pub async fn import_items(
     State(state): State<Arc<AppState>>,
+    Extension(space): Extension<SpaceId>,
     Json(body): Json<Value>,
 ) -> AppResult<Response> {
     let name = body
@@ -221,9 +239,9 @@ pub async fn import_items(
     // 同名合集只能被一个导入请求创建，避免并发导入各建一个同名合集。
     let name_lock = state.lock_for(&format!("collection|{name}")).clone();
     let _name_guard = name_lock.lock().await;
-    let id = match repo::find_collection_by_name(&state.db, &name).await? {
+    let id = match repo::find_collection_by_name(&state.db, &name, space.as_str()).await? {
         Some(id) => id,
-        None => repo::create_collection(&state.db, &name)
+        None => repo::create_collection(&state.db, &name, space.as_str())
             .await?
             .get("id")
             .and_then(Value::as_str)
@@ -245,6 +263,7 @@ pub async fn import_items(
 /// POST /api/v1/collections/{id}/items
 pub async fn add_item(
     State(state): State<Arc<AppState>>,
+    Extension(space): Extension<SpaceId>,
     AxPath(id): AxPath<String>,
     Json(body): Json<Value>,
 ) -> AppResult<Response> {
@@ -252,6 +271,7 @@ pub async fn add_item(
     if url.is_empty() {
         return Err(AppError::InvalidInput("没有识别到视频链接".into()));
     }
+    ensure_owner(&state, &id, space.as_str()).await?;
     if repo::get_collection(&state.db, &id).await?.is_none() {
         return Err(AppError::NotFound("合集不存在".into()));
     }
@@ -285,9 +305,11 @@ pub async fn add_item(
 /// DELETE /api/v1/collections/{id}/items
 pub async fn remove_item(
     State(state): State<Arc<AppState>>,
+    Extension(space): Extension<SpaceId>,
     AxPath(id): AxPath<String>,
     Json(body): Json<Value>,
 ) -> AppResult<Response> {
+    ensure_owner(&state, &id, space.as_str()).await?;
     let url = urlnorm::normalize_url(body.get("url").and_then(Value::as_str).unwrap_or(""));
     if url.is_empty() {
         return Err(AppError::InvalidInput("没有识别到视频链接".into()));
@@ -306,9 +328,11 @@ pub async fn remove_item(
 /// POST /api/v1/collections/{id}/summarize —— 批量总结 SSE。
 pub async fn summarize(
     State(state): State<Arc<AppState>>,
+    Extension(space): Extension<SpaceId>,
     AxPath(id): AxPath<String>,
     Json(body): Json<Value>,
 ) -> AppResult<Response> {
+    ensure_owner(&state, &id, space.as_str()).await?;
     let refresh = body
         .get("refresh")
         .and_then(Value::as_bool)
@@ -458,9 +482,11 @@ pub async fn summarize(
 /// POST /api/v1/collections/{id}/chat —— 合集问答 SSE。
 pub async fn chat(
     State(state): State<Arc<AppState>>,
+    Extension(space): Extension<SpaceId>,
     AxPath(id): AxPath<String>,
     Json(body): Json<Value>,
 ) -> AppResult<Response> {
+    ensure_owner(&state, &id, space.as_str()).await?;
     let messages = clean_messages(body.get("messages"));
     if messages.is_empty() {
         return Err(AppError::InvalidInput("请输入问题".into()));

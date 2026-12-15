@@ -35,6 +35,8 @@ cargo build --release
 
 开发模式：`cargo run`。打开 http://127.0.0.1:8000 ，也支持 `?url=<视频链接>` 自动提取。
 
+监听 `0.0.0.0` 时，提取、总结和下载对访问者开放。删除转写缓存、下载文件和合集在独立页面 `/manage`，需要管理口令：设置 `APP_TOKEN`，或在首次启动后查看 `data/app.token`。只在 `127.0.0.1` 监听且没有 `APP_TOKEN` 时，打开 `/manage` 也不需要口令。页面里填写的模型地址必须是公网 https；本机模型写在 `.env` 的 `OPENAI_BASE_URL`。
+
 右上角齿轮可配置任意 OpenAI 兼容模型（接口地址 / API Key / 模型名）。配置只保存在浏览器 `localStorage`，生成内容时随请求临时传给本地服务使用，不写入服务器、不落盘；也可以继续用 `.env` 配置全局默认模型。
 
 总结模板设置保存在浏览器 `video2text.summary.options`，文字稿与各功能结果缓存在本地 sqlite。

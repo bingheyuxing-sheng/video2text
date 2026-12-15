@@ -33,6 +33,13 @@ pub fn short_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
 }
 
+/// 密码学随机的小写十六进制，用来做浏览器空间和管理口令。
+pub fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut buf);
+    buf.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// 临时文件放这里。`/tmp` 只剩十几兆时，改到项目下的 `data/tmp`。
 ///
 /// 只在首次调用时探测一次磁盘，避免每次调用都启动 `df`。

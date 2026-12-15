@@ -1,14 +1,17 @@
 //! HTTP 路由组装。
 
 pub mod ai;
+pub mod auth;
 pub mod batch;
 pub mod collections;
 pub mod health;
 pub mod media;
+pub mod space;
 pub mod videos;
 
 use std::sync::Arc;
 
+use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{delete, get, get_service, post};
 use axum::Router;
 use tower_http::services::{ServeDir, ServeFile};
@@ -17,6 +20,11 @@ use crate::state::AppState;
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route(
+            "/api/v1/session",
+            get(auth::session_get).post(auth::session_post),
+        )
+        .route("/api/v1/admin/catalog", get(auth::catalog))
         .route("/api/v1/health", get(health::health))
         .route("/api/v1/videos/resolve", post(batch::resolve))
         .route("/api/v1/videos/episodes", post(batch::episodes))
@@ -59,6 +67,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/collections/:id/chat", post(collections::chat))
         .nest_service("/static", ServeDir::new("static"))
+        .route("/manage", get_service(ServeFile::new("static/manage.html")))
         .route("/", get_service(ServeFile::new("static/index.html")))
+        .layer(from_fn_with_state(state.clone(), auth::guard))
+        .layer(from_fn(space::attach))
         .with_state(state)
 }

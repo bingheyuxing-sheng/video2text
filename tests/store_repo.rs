@@ -6,6 +6,9 @@ use sqlx::SqlitePool;
 use std::str::FromStr;
 use video2text::repositories;
 
+/// 测试用的浏览器空间号，与页面下发的 64 位十六进制一致。
+const OWNER: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
 async fn temp_pool() -> (SqlitePool, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.db");
@@ -89,13 +92,13 @@ async fn collection_flow_matches_python_shape() {
     .unwrap();
     let shape = &f["store_shape"];
 
-    let c1 = repositories::collection::create_collection(&pool, "  测试合集  ")
+    let c1 = repositories::collection::create_collection(&pool, "  测试合集  ", OWNER)
         .await
         .unwrap();
-    let c2 = repositories::collection::create_collection(&pool, &"x".repeat(100))
+    let c2 = repositories::collection::create_collection(&pool, &"x".repeat(100), OWNER)
         .await
         .unwrap();
-    let c3 = repositories::collection::create_collection(&pool, "   ")
+    let c3 = repositories::collection::create_collection(&pool, "   ", OWNER)
         .await
         .unwrap();
     assert_eq!(c1["name"], shape["create"]["c1_name"]);
@@ -235,10 +238,10 @@ async fn collection_flow_matches_python_shape() {
 #[tokio::test]
 async fn forgetting_a_url_only_touches_the_collections_that_hold_it() {
     let (pool, _dir) = temp_pool().await;
-    let first = repositories::collection::create_collection(&pool, "合集一")
+    let first = repositories::collection::create_collection(&pool, "合集一", OWNER)
         .await
         .unwrap();
-    let second = repositories::collection::create_collection(&pool, "合集二")
+    let second = repositories::collection::create_collection(&pool, "合集二", OWNER)
         .await
         .unwrap();
     let first_id = first["id"].as_str().unwrap();

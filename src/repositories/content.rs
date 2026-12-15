@@ -93,6 +93,42 @@ pub async fn save_feature(
     Ok(())
 }
 
+/// 管理页用的缓存索引。只返回标题和地址，不带字幕正文。
+pub async fn list_briefs(pool: &SqlitePool) -> Result<Vec<Value>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT url, content, updated_at FROM contents ORDER BY updated_at DESC LIMIT 500",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let url: String = row.try_get("url")?;
+        let raw: String = row.try_get("content")?;
+        let content: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let title = content
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let author = content
+            .get("author")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .take(40)
+            .collect::<String>();
+        out.push(serde_json::json!({
+            "url": url,
+            "title": title,
+            "author": author,
+            "updatedAt": row.try_get::<f64, _>("updated_at")?,
+        }));
+    }
+    Ok(out)
+}
+
 /// 清除某个 URL 的全部内容/功能缓存，等价于 `store.clear`。
 pub async fn clear(pool: &SqlitePool, url: &str) -> Result<(), sqlx::Error> {
     let url = crate::urlnorm::cache_key(url);

@@ -1,0 +1,93 @@
+.manage {
+  min-height: 100%;
+  padding: 28px 20px 48px;
+}
+.manage-wrap {
+  width: min(760px, 100%);
+  margin: 0 auto;
+  display: grid;
+  gap: 18px;
+}
+.manage-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.manage-head h1,
+.manage-lock h1 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-weight: 400;
+  letter-spacing: normal;
+  line-height: 1.2;
+}
+.manage-head h1 { font-size: 30px; }
+.manage-head a {
+  color: var(--ink-soft);
+  font-size: 14px;
+  text-underline-offset: 3px;
+}
+.manage-head a:hover { color: var(--ink); }
+.manage-card,
+.manage-lock {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: none;
+  padding: 32px;
+}
+.manage-lock {
+  width: min(420px, 100%);
+  margin: 12vh auto 0;
+  display: grid;
+  gap: 12px;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-2);
+}
+.manage-lock h1 { font-size: 30px; }
+.manage-lock p,
+.manage-card p { margin: 0; }
+.manage-lock input,
+.manage input[type="search"] {
+  width: 100%;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--soft);
+  padding: 10px 12px;
+}
+.manage-error { color: var(--red); font-size: 13px; }
+.manage-card h2 {
+  margin: 0 0 12px;
+  font-family: var(--font-serif);
+  font-weight: 400;
+  font-size: 20px;
+  line-height: 1.33;
+}
+.manage-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px 12px;
+  align-items: center;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.manage-row b { display: block; }
+.manage-row span { color: var(--muted); font-size: 12px; word-break: break-all; }
+.manage-row .tools { display: flex; gap: 8px; }
+.manage-items { grid-column: 1 / -1; display: grid; gap: 6px; }
+.manage-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+  padding: 6px 0 6px 12px;
+}
+.manage .ghost {
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.manage .danger { color: var(--red); }

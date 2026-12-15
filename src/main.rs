@@ -26,11 +26,26 @@ async fn main() {
         .await
         .expect("无法初始化数据库表");
 
+    if state.auth_token.is_empty() {
+        tracing::info!("仅本机监听，删除不需要管理口令");
+    } else if std::env::var("APP_TOKEN")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        tracing::info!("删除和清空需要管理口令（来自 APP_TOKEN）");
+    } else {
+        tracing::info!("删除和清空需要管理口令，见 data/app.token");
+    }
     let app = api::router(state.clone());
     let addr = format!("{}:{}", state.settings.host, state.settings.port);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| panic!("无法监听 {addr}: {e}"));
     tracing::info!("video2text 已启动: http://{addr}");
-    axum::serve(listener, app).await.expect("服务异常退出");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .expect("服务异常退出");
 }
