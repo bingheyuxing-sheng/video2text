@@ -3,10 +3,9 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::HeaderMap;
-use axum::response::sse::{KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::Json;
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -16,14 +15,6 @@ use crate::services::{extractor, Progress};
 use crate::sse;
 use crate::state::AppState;
 use crate::urlnorm;
-
-fn sse_headers() -> HeaderMap {
-    let mut h = HeaderMap::new();
-    h.insert("Cache-Control", "no-cache".parse().unwrap());
-    h.insert("X-Accel-Buffering", "no".parse().unwrap());
-    h.insert("Connection", "keep-alive".parse().unwrap());
-    h
-}
 
 /// 把 bibigpt 内容页链接还原成真实视频地址，统一缓存键。
 pub async fn canonical_url(state: &AppState, url: &str) -> String {
@@ -41,12 +32,6 @@ pub async fn canonical_url(state: &AppState, url: &str) -> String {
             .unwrap_or_else(|| url.to_string()),
         Err(_) => url.to_string(),
     }
-}
-
-fn elapsed(t0: std::time::Instant) -> f64 {
-    format!("{:.1}", t0.elapsed().as_secs_f64())
-        .parse()
-        .unwrap_or_default()
 }
 
 fn progress_event(p: &Progress) -> axum::response::sse::Event {
@@ -92,7 +77,7 @@ pub async fn transcript(
             if !subs.is_empty() && !refresh {
                 yield sse::event("meta", json!({ "content": public_content(&content) }));
                 yield sse::event("transcript", transcript_payload(&subs));
-                yield sse::event("done", json!({ "cached": true, "elapsed": elapsed(t0) }));
+                yield sse::event("done", json!({ "cached": true, "elapsed": sse::elapsed_since(t0) }));
                 return;
             }
         }
@@ -100,7 +85,7 @@ pub async fn transcript(
         yield sse::stage("resolve", "正在解析视频…");
         let mut content = cached_content.unwrap_or(Value::Null);
         if content.is_null() {
-            content = match extractor::extract(&state.http, &url, &cookie).await {
+            content = match extractor::extract(&state, &url, &cookie).await {
                 Ok(c) => c,
                 Err(exc) => {
                     yield sse::error(format!("解析失败：{}", exc.user_message()));
@@ -115,17 +100,18 @@ pub async fn transcript(
         if content.get("subtitles").and_then(Value::as_array).map(|a| a.is_empty()).unwrap_or(true) {
             yield sse::stage("asr", "未找到字幕，正在提取语音…");
             let (tx, mut rx) = mpsc::unbounded_channel::<Progress>();
-            let http = state.http.clone();
+            let state_task = state.clone();
             let content_in = content.clone();
             let cookie_owned = cookie.clone();
-            let mut handle = tokio::spawn(async move {
-                extractor::transcribe_if_needed(&http, content_in, Some(&tx), &cookie_owned).await
-            });
+            let mut task = crate::util::AbortOnDrop(tokio::spawn(async move {
+                extractor::transcribe_if_needed(&state_task, content_in, Some(&tx), &cookie_owned)
+                    .await
+            }));
             loop {
                 tokio::select! {
                     biased;
                     Some(p) = rx.recv() => yield progress_event(&p),
-                    r = &mut handle => {
+                    r = &mut task.0 => {
                         if let Ok(c) = r { content = c }
                         break;
                     }
@@ -138,8 +124,8 @@ pub async fn transcript(
 
         let subs = content.get("subtitles").and_then(Value::as_array).cloned().unwrap_or_default();
         if subs.is_empty() {
-            let cli = crate::services::asr::whisper_cli_path();
-            let model = crate::services::asr::find_ggml_model();
+            let cli = crate::services::asr::whisper_cli_path(&state.settings);
+            let model = crate::services::asr::find_ggml_model(&state.settings);
             let message = content
                 .get("asrError")
                 .and_then(Value::as_str)
@@ -159,18 +145,10 @@ pub async fn transcript(
 
         let _ = crate::repositories::content::save_content(&state.db, &content).await;
         yield sse::event("transcript", transcript_payload(&subs));
-        yield sse::event("done", json!({ "cached": false, "elapsed": elapsed(t0) }));
+        yield sse::event("done", json!({ "cached": false, "elapsed": sse::elapsed_since(t0) }));
     };
 
-    Ok((
-        sse_headers(),
-        Sse::new(futures_util::StreamExt::map(
-            stream,
-            |ev| -> Result<_, std::convert::Infallible> { Ok(ev) },
-        ))
-        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))),
-    )
-        .into_response())
+    Ok(sse::response(stream))
 }
 
 fn safe_id(raw: &str) -> Option<String> {
@@ -234,30 +212,42 @@ async fn remove_saved_media(url: &str) {
 }
 
 /// 清掉一条视频的转写缓存和本机下载文件。
-pub async fn purge_cached_video(state: &AppState, url: &str) {
+/// 返回 `false` 表示仍有转写/下载任务在跑，本次放弃删除，避免刚删完又被写回来。
+pub async fn purge_cached_video(state: &AppState, url: &str) -> bool {
     let normalized = urlnorm::normalize_url(url);
     if normalized.is_empty() {
-        return;
+        return true;
     }
     let key = urlnorm::cache_key(&normalized);
-    // 与进行中的转写/下载串行，避免刚删完又被在途任务写回来。
-    // 只做有限等待：正在跑本地语音识别时不能让删除请求一直挂着。
-    const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-    let content_lock = state.lock_for(&normalized).clone();
-    let video_lock = state.lock_for(&format!("{key}|download|video")).clone();
-    let audio_lock = state.lock_for(&format!("{key}|download|audio")).clone();
-    let _content_guard = tokio::time::timeout(WAIT, content_lock.lock()).await.ok();
-    let _video_guard = tokio::time::timeout(WAIT, video_lock.lock()).await.ok();
-    let _audio_guard = tokio::time::timeout(WAIT, audio_lock.lock()).await.ok();
-    let mut cleared = std::collections::HashSet::new();
-    for item in [normalized.as_str(), key.as_str()] {
-        if item.is_empty() || !cleared.insert(item.to_string()) {
-            continue;
+    // 同一个视频可能以「原始链接」和「规范链接」两种形式加锁，两种都要等。
+    let mut keys = vec![normalized.clone()];
+    if !key.is_empty() && key != normalized {
+        keys.push(key.clone());
+    }
+    // 所有相关锁并行等待，整体最多等 2 秒；正在跑本地语音识别时不能让删除请求一直挂着。
+    let mut locks = Vec::new();
+    for item in &keys {
+        locks.push(state.lock_for(item).lock_owned());
+        for kind in ["video", "audio"] {
+            locks.push(
+                state
+                    .lock_for(&format!("{item}|download|{kind}"))
+                    .lock_owned(),
+            );
         }
+    }
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+    let Ok(_guards) = tokio::time::timeout(WAIT, futures_util::future::join_all(locks)).await
+    else {
+        tracing::warn!(url = %normalized, "转写或下载仍在进行，暂不删除缓存");
+        return false;
+    };
+    for item in &keys {
         let _ = crate::repositories::content::clear(&state.db, item).await;
     }
     // 下载目录按稳定地址命名，只按它删一次。
     remove_saved_media(&key).await;
+    true
 }
 
 /// POST /api/v1/videos/forget —— 从合集、转写缓存和本机下载文件里删除这些视频。
@@ -291,11 +281,29 @@ pub async fn forget(
     if keys.is_empty() {
         return Err(AppError::InvalidInput("没有识别到要删除的视频".into()));
     }
-    for url in &keys {
-        purge_cached_video(&state, url).await;
-    }
+    // 有界并发清理，避免一次删除几百条时串行等待太久。
+    let purge_state = state.clone();
+    let results: Vec<(String, bool)> = futures_util::stream::iter(keys.clone())
+        .map(|url| {
+            let st = purge_state.clone();
+            async move {
+                let ok = purge_cached_video(&st, &url).await;
+                (url, ok)
+            }
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    let skipped: Vec<String> = results
+        .into_iter()
+        .filter_map(|(url, ok)| (!ok).then_some(url))
+        .collect();
     let removed = crate::repositories::collection::remove_urls_everywhere(&state.db, &keys).await?;
-    Ok(Json(
-        json!({ "ok": true, "removed": removed, "purged": targets }),
-    ))
+    let purged = targets.saturating_sub(skipped.len());
+    Ok(Json(json!({
+        "ok": true,
+        "removed": removed,
+        "purged": purged,
+        "skipped": skipped,
+    })))
 }

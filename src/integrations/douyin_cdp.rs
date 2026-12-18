@@ -15,11 +15,20 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-use crate::config::settings;
+use crate::config::Settings;
 use crate::error::{AppError, AppResult};
 use crate::integrations::UA;
 
 const MIN_VIDEO_BYTES: u64 = 30_000;
+/// 单条 CDP 指令的等待上限。
+const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// 打开作品页后等页面脚本启动的时间。
+const PAGE_SETTLE: Duration = Duration::from_secs(6);
+/// 轮询媒体请求的间隔与轮数。
+const MEDIA_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const MEDIA_POLL_ROUNDS: usize = 24;
+/// 抓到画面后再等音轨出现的宽限时间。
+const AUDIO_GRACE: Duration = Duration::from_secs(2);
 
 /// CDP 请求 id → 等待响应的通道。
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>;
@@ -90,8 +99,8 @@ fn cdp_http() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-fn cdp_base() -> String {
-    let raw = settings().douyin_cdp.trim().trim_end_matches('/');
+fn cdp_base(settings: &Settings) -> String {
+    let raw = settings.douyin_cdp.trim().trim_end_matches('/');
     if raw.is_empty() {
         "http://127.0.0.1:18801".into()
     } else {
@@ -115,8 +124,8 @@ async fn cdp_up(http: &reqwest::Client, base: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn find_chrome() -> Option<String> {
-    let explicit = settings().douyin_chrome.trim();
+fn find_chrome(settings: &Settings) -> Option<String> {
+    let explicit = settings.douyin_chrome.trim();
     if !explicit.is_empty() && Path::new(explicit).is_file() {
         return Some(explicit.to_string());
     }
@@ -126,15 +135,8 @@ fn find_chrome() -> Option<String> {
         "chromium",
         "chromium-browser",
     ] {
-        if let Ok(output) = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("command -v {name}"))
-            .output()
-        {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() && Path::new(&path).is_file() {
-                return Some(path);
-            }
+        if let Some(path) = crate::util::find_in_path(name) {
+            return Some(path.to_string_lossy().into_owned());
         }
     }
     playwright_chrome()
@@ -162,15 +164,20 @@ fn playwright_chrome() -> Option<String> {
         .map(|(_, path)| path.to_string_lossy().into_owned())
 }
 
-fn profile_dir() -> PathBuf {
-    let custom = settings().douyin_profile.trim();
-    let path = if custom.is_empty() {
+/// Chrome 用户数据目录。空字符串走默认位置 `data/dy-chrome-profile`；不创建目录。
+pub fn profile_path_from(custom: &str) -> PathBuf {
+    let custom = custom.trim();
+    if custom.is_empty() {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join("data/dy-chrome-profile")
     } else {
         PathBuf::from(custom)
-    };
+    }
+}
+
+fn profile_dir(settings: &Settings) -> PathBuf {
+    let path = profile_path_from(&settings.douyin_profile);
     let _ = std::fs::create_dir_all(&path);
     std::fs::canonicalize(&path).unwrap_or(path)
 }
@@ -180,8 +187,8 @@ fn start_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-async fn ensure_cdp(http: &reqwest::Client) -> AppResult<()> {
-    let base = cdp_base();
+async fn ensure_cdp(settings: &Settings, http: &reqwest::Client) -> AppResult<()> {
+    let base = cdp_base(settings);
     if cdp_up(http, &base).await {
         return Ok(());
     }
@@ -189,12 +196,12 @@ async fn ensure_cdp(http: &reqwest::Client) -> AppResult<()> {
     if cdp_up(http, &base).await {
         return Ok(());
     }
-    let chrome = find_chrome().ok_or_else(|| {
+    let chrome = find_chrome(settings).ok_or_else(|| {
         AppError::ToolExecution(
             "浏览器不可用。请安装 Chrome/Chromium，或在 .env 设置 DY_CHROME".into(),
         )
     })?;
-    let profile = profile_dir();
+    let profile = profile_dir(settings);
     let log_path = scratch_dir().join("chrome-cdp.log");
     let log = std::fs::File::create(&log_path).ok();
     let mut cmd = Command::new(&chrome);
@@ -310,10 +317,10 @@ struct Capture {
     duration: f64,
 }
 
-async fn capture_media(aweme_id: &str) -> AppResult<Capture> {
+async fn capture_media(settings: &Settings, aweme_id: &str) -> AppResult<Capture> {
     let http = cdp_http();
-    ensure_cdp(&http).await?;
-    let base = cdp_base();
+    ensure_cdp(settings, &http).await?;
+    let base = cdp_base(settings);
     let blank =
         percent_encoding::utf8_percent_encode("about:blank", percent_encoding::NON_ALPHANUMERIC);
     let opened = open_tab(&http, &base, &blank.to_string()).await?;
@@ -398,7 +405,7 @@ async fn capture_media(aweme_id: &str) -> AppResult<Capture> {
         };
 
         let wait = |rx: oneshot::Receiver<Result<Value, String>>, id: i64, pending: Pending| async move {
-            match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            match tokio::time::timeout(CDP_CALL_TIMEOUT, rx).await {
                 Ok(Ok(Ok(value))) => Ok(value),
                 Ok(Ok(Err(message))) => Err(AppError::ToolExecution(message)),
                 _ => {
@@ -419,7 +426,7 @@ async fn capture_media(aweme_id: &str) -> AppResult<Capture> {
         wait(rx1, seq, pending.clone()).await?;
         let rx2 = call(&mut seq, &tx, "Page.enable", json!({}));
         wait(rx2, seq, pending.clone()).await?;
-        let cookies = cookie_list(&settings().douyin_cookie);
+        let cookies = cookie_list(&settings.douyin_cookie);
         if !cookies.is_empty() {
             let rx_cookie = call(
                 &mut seq,
@@ -432,7 +439,7 @@ async fn capture_media(aweme_id: &str) -> AppResult<Capture> {
         let page = format!("https://www.douyin.com/video/{aweme_id}");
         let rx3 = call(&mut seq, &tx, "Page.navigate", json!({ "url": page }));
         wait(rx3, seq, pending.clone()).await?;
-        tokio::time::sleep(Duration::from_secs(6)).await;
+        tokio::time::sleep(PAGE_SETTLE).await;
         let rx4 = call(
             &mut seq,
             &tx,
@@ -444,19 +451,18 @@ async fn capture_media(aweme_id: &str) -> AppResult<Capture> {
         );
         let _ = wait(rx4, seq, pending.clone()).await;
 
-        for _ in 0..24 {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+        for _ in 0..MEDIA_POLL_ROUNDS {
+            tokio::time::sleep(MEDIA_POLL_INTERVAL).await;
             let (videos, audios) = urls
                 .lock()
                 .map(|g| (g.video.len(), g.audio.len()))
                 .unwrap_or((0, 0));
             if videos > 0 {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(AUDIO_GRACE).await;
                 let audios_now = urls.lock().map(|g| g.audio.len()).unwrap_or(audios);
-                if audios_now > 0 || audios > 0 {
-                    break;
+                if audios_now == 0 && audios == 0 {
+                    tokio::time::sleep(AUDIO_GRACE).await;
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
                 break;
             }
         }
@@ -753,6 +759,7 @@ async fn transcode_if_needed(dest: &Path) {
             ])
             .arg(&tmp)
             .env("TMPDIR", scratch_dir())
+            .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
             .output(),
     )
@@ -805,14 +812,14 @@ fn clean_title(raw: &str) -> String {
 }
 
 /// 打开作品页，返回标题、作者、封面和可立刻拉取的视频直链。直链有时效，调用方应马上使用。
-pub async fn probe(url: &str) -> AppResult<Value> {
+pub async fn probe(settings: &Settings, url: &str) -> AppResult<Value> {
     let target = resolve_target(url).await?;
     if target.note {
         return Err(AppError::UnsupportedPlatform(
             "这是抖音图文笔记，当前只支持视频".into(),
         ));
     }
-    let captured = capture_media(&target.id).await?;
+    let captured = capture_media(settings, &target.id).await?;
     let title = clean_title(&captured.title);
     if title.is_empty() && captured.urls.is_empty() {
         return Err(AppError::ExternalService(
@@ -888,6 +895,7 @@ async fn mux_audio(http: &reqwest::Client, audio_url: &str, dest: &Path) -> AppR
         .args(["-c", "copy", "-movflags", "+faststart", "-shortest"])
         .arg(&tmp)
         .env("TMPDIR", scratch_dir())
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .output()
         .await
@@ -909,22 +917,47 @@ async fn mux_audio(http: &reqwest::Client, audio_url: &str, dest: &Path) -> AppR
 }
 
 /// 把抖音视频原片写到 `dest`（mp4）。直链只在浏览器当次播放时有效，抓到后立刻下载。
-pub async fn save_video(http: &reqwest::Client, url: &str, dest: &Path) -> AppResult<Saved> {
+/// 先写到同目录的临时文件，全部完成后再换名，避免多个请求同时写同一个文件互相覆盖。
+pub async fn save_video(
+    settings: &Settings,
+    http: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+) -> AppResult<Saved> {
     let target = resolve_target(url).await?;
     if target.note {
         return Err(AppError::UnsupportedPlatform(
             "这是抖音图文笔记，当前只下载视频原片".into(),
         ));
     }
-    let captured = capture_media(&target.id).await?;
+    let captured = capture_media(settings, &target.id).await?;
     if captured.urls.is_empty() {
         return Err(AppError::ExternalService(
             "页面没加载出内容（可能被风控）".into(),
         ));
     }
-    let duration = download_best(http, &captured.urls, dest, captured.duration).await?;
-    let audio = best_play_url(&captured.audio_urls);
-    let _ = mux_audio(http, &audio, dest).await;
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let stem = dest
+        .file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "video".into());
+    let work = parent.join(format!(
+        ".{stem}.{}.save.mp4",
+        uuid::Uuid::new_v4().simple()
+    ));
+    // 请求被取消时删掉半成品，别在 downloads 目录里留下没人认领的大文件。
+    let mut guard = crate::util::TempFileGuard::new(work.clone());
+    let duration: f64 = async {
+        let duration = download_best(http, &captured.urls, &work, captured.duration).await?;
+        let audio = best_play_url(&captured.audio_urls);
+        let _ = mux_audio(http, &audio, &work).await;
+        Ok::<f64, AppError>(duration)
+    }
+    .await?;
+    if let Err(err) = tokio::fs::rename(&work, dest).await {
+        return Err(AppError::Internal(format!("无法保存视频文件: {err}")));
+    }
+    guard.disarm();
     let title = clean_title(&captured.title);
     Ok(Saved {
         id: target.id,

@@ -1,5 +1,4 @@
-//! OpenAI 兼容 LLM 客户端：流式、重试、免费通道串行限流。
-//! 对齐 `core/llm.py`（含 429 快速失败的原行为）。
+//! OpenAI 兼容 LLM 客户端：流式、退避重试、免费通道串行限流。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +7,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::config::settings;
+use crate::config::Settings;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
@@ -23,13 +22,12 @@ pub struct LlmConfig {
 }
 
 /// 服务端默认配置快照（便于测试注入）。
-pub fn defaults() -> LlmConfig {
-    let s = settings();
+pub fn config_from(settings: &Settings) -> LlmConfig {
     LlmConfig {
-        base_url: s.openai_base_url.clone(),
-        api_key: s.openai_api_key.clone(),
-        model: s.model.clone(),
-        free_fallback: s.free_fallback,
+        base_url: settings.openai_base_url.clone(),
+        api_key: settings.openai_api_key.clone(),
+        model: settings.model.clone(),
+        free_fallback: settings.free_fallback,
     }
 }
 
@@ -67,29 +65,27 @@ pub fn resolve_with(defaults: &LlmConfig, override_ai: Option<&Value>) -> LlmCon
     if !model.is_empty() {
         cfg.model = model;
     }
-    cfg.free_fallback = cfg.base_url.to_lowercase().contains("pollinations");
+    cfg.free_fallback = is_free_endpoint(&cfg.base_url);
     cfg
 }
 
-pub fn resolve(override_ai: Option<&Value>) -> LlmConfig {
-    resolve_with(&defaults(), override_ai)
+/// 免 Key 的免费通道地址（含旧版 Pollinations，兼容已保存的配置）。
+pub fn is_free_endpoint(base_url: &str) -> bool {
+    let base = base_url.to_lowercase();
+    base.contains("pollinations") || base.contains("apillmfree") || base.contains("freeapiai")
 }
 
 /// 免费通道单次请求上限约 1.6 万字符，付费模型可放宽。
-pub fn transcript_limit(override_ai: Option<&Value>) -> usize {
-    if resolve(override_ai).free_fallback {
-        11000
-    } else {
-        48000
-    }
-}
-
 pub fn transcript_limit_with(defaults: &LlmConfig, override_ai: Option<&Value>) -> usize {
     if resolve_with(defaults, override_ai).free_fallback {
         11000
     } else {
         48000
     }
+}
+
+pub fn transcript_limit_for(settings: &Settings, override_ai: Option<&Value>) -> usize {
+    transcript_limit_with(&config_from(settings), override_ai)
 }
 
 pub fn endpoint(cfg: &LlmConfig) -> String {
@@ -108,7 +104,7 @@ fn payload(cfg: &LlmConfig, messages: &[Value], stream: bool, temperature: f64) 
         "stream": stream,
         "temperature": temperature,
     });
-    if cfg.free_fallback {
+    if cfg.base_url.to_lowercase().contains("pollinations") {
         p["referrer"] = json!("video2text");
     }
     p
@@ -116,7 +112,11 @@ fn payload(cfg: &LlmConfig, messages: &[Value], stream: bool, temperature: f64) 
 
 /// 页面提交的模型地址必须是公网 https。与服务器 `.env` 里配置的地址相同则放行，
 /// 这样本机 Ollama 仍可以写在 OPENAI_BASE_URL 里。
-async fn guard_llm_target(endpoint_url: &str, override_ai: Option<&Value>) -> AppResult<()> {
+async fn guard_llm_target(
+    settings: &Settings,
+    endpoint_url: &str,
+    override_ai: Option<&Value>,
+) -> AppResult<()> {
     let requested = override_ai
         .and_then(|value| value.get("baseUrl"))
         .and_then(Value::as_str)
@@ -126,7 +126,7 @@ async fn guard_llm_target(endpoint_url: &str, override_ai: Option<&Value>) -> Ap
         return Ok(());
     }
     let server = endpoint(&LlmConfig {
-        base_url: settings().openai_base_url.clone(),
+        base_url: settings.openai_base_url.clone(),
         api_key: String::new(),
         model: String::new(),
         free_fallback: false,
@@ -151,7 +151,49 @@ fn same_http_target(left: &str, right: &str) -> bool {
         && left.path().trim_end_matches('/') == right.path().trim_end_matches('/')
 }
 
-/// 流式对话：逐段产出文本，出错时返回 Llm 错误。
+/// 可重试的 HTTP 状态码：限流与上游临时错误。
+fn retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504)
+}
+
+/// 第 `attempt` 次重试前等待（attempt 从 1 开始）：1s、2s、4s、8s 封顶。
+fn retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(3);
+    Duration::from_secs(1u64 << shift)
+}
+
+/// 从 SSE 一行里取出增量文本。返回 `Some(Some(text))` 表示文本，
+/// `Some(None)` 表示 `[DONE]`，`None` 表示忽略该行。
+fn parse_data_line(line: &str) -> Option<Option<String>> {
+    let data = line.strip_prefix("data:")?.trim();
+    if data == "[DONE]" {
+        return Some(None);
+    }
+    let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+        return None;
+    };
+    let piece = chunk
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .and_then(|c0| c0.get("delta"))
+        .and_then(|d| d.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if piece.is_empty() {
+        None
+    } else {
+        Some(Some(piece.to_string()))
+    }
+}
+
+/// 一次流式尝试的结果：成功产出 / 可重试错误 / 已产出后中断。
+enum AttemptEnd {
+    Finished,
+    Failed(String),
+}
+
+/// 流式对话：逐段产出文本，失败时返回明确的错误事件。
 /// 免费通道全局排队并保留最小请求间隔（对应 Python `_free_channel_lock`）。
 pub async fn stream_chat(
     state: &Arc<AppState>,
@@ -160,17 +202,28 @@ pub async fn stream_chat(
     max_retries: u32,
     override_ai: Option<Value>,
 ) -> Result<impl futures_util::Stream<Item = AppResult<String>>, AppError> {
-    let cfg = resolve(override_ai.as_ref());
+    let cfg = resolve_with(&config_from(&state.settings), override_ai.as_ref());
     let free = cfg.free_fallback;
     let http = state.http.clone();
     let url = endpoint(&cfg);
-    guard_llm_target(&url, override_ai.as_ref()).await?;
+    guard_llm_target(&state.settings, &url, override_ai.as_ref()).await?;
+    // 本地模型（Ollama / llama.cpp / 内网网关）同一时刻只能算一个请求，
+    // 走比云端更紧的闸门；排队名额在整个流式回答期间一直持有。
+    let local = crate::netguard::targets_local_host(&url);
     let body = payload(&cfg, &messages, true, temperature);
     let api_key = cfg.api_key.clone();
     let free_lock = state.free_lock.clone();
     let last_time = state.last_free_request.clone();
+    let state_for_slot = state.clone();
 
     let stream = async_stream::stream! {
+        let _model_slot = match crate::services::acquire_model_slot(&state_for_slot, local).await {
+            Ok(permit) => permit,
+            Err(exc) => {
+                yield Err(exc);
+                return;
+            }
+        };
         // 免费通道：全局串行 + 最小间隔，锁在整个流期间持有
         let _guard = if free {
             let guard = free_lock.lock().await;
@@ -188,11 +241,8 @@ pub async fn stream_chat(
             None
         };
 
-        let mut last_error = String::new();
         let mut attempt: u32 = 0;
-        'attempts: loop {
-            let mut produced = false;
-            let retry_wait = Duration::from_secs(5);
+        loop {
             let mut req = http
                 .post(&url)
                 .header("content-type", "application/json")
@@ -201,89 +251,103 @@ pub async fn stream_chat(
             if !api_key.is_empty() {
                 req = req.bearer_auth(&api_key);
             }
+            let failure: Option<String>;
             match req.send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     if status >= 400 {
                         let text = resp.text().await.unwrap_or_default();
                         let snippet: String = text.chars().take(300).collect();
-                        if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < max_retries {
-                            // 与 Python 一致：break 直接跳出重试循环并报错
-                            last_error = format!("模型接口 HTTP {status}");
-                            let _ = retry_wait;
-                            break 'attempts;
+                        let message = format!("模型接口 HTTP {status}: {snippet}");
+                        if retryable_status(status) && attempt < max_retries {
+                            failure = Some(format!("模型接口 HTTP {status}"));
+                        } else {
+                            yield Err(AppError::Llm(if snippet.is_empty() {
+                                format!("模型接口 HTTP {status}")
+                            } else {
+                                message
+                            }));
+                            return;
                         }
-                        yield Err(AppError::Llm(format!("模型接口 HTTP {status}: {snippet}")));
-                        return;
-                    }
-                    let mut byte_stream = resp.bytes_stream();
-                    let mut buf: Vec<u8> = Vec::new();
-                    'lines: loop {
-                        let next = tokio::time::timeout(Duration::from_secs(180), byte_stream.next()).await;
-                        match next {
-                            Err(_) => {
-                                last_error = "TimeoutError: 读取超时".into();
-                                break 'lines;
-                            }
-                            Ok(None) => break 'lines,
-                            Ok(Some(Err(e))) => {
-                                last_error = format!("请求失败: {e}");
-                                break 'lines;
-                            }
-                            Ok(Some(Ok(bytes))) => {
-                                buf.extend_from_slice(&bytes);
-                                while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-                                    let line = String::from_utf8_lossy(&buf[..pos]).trim_end_matches('\r').to_string();
-                                    buf.drain(..=pos);
-                                    let Some(data) = line.strip_prefix("data:") else { continue };
-                                    let data = data.trim();
-                                    if data == "[DONE]" {
-                                        // 正常结束
-                                        break 'attempts;
-                                    }
-                                    let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
-                                    let Some(piece) = chunk
-                                        .get("choices")
-                                        .and_then(Value::as_array)
-                                        .and_then(|c| c.first())
-                                        .and_then(|c0| c0.get("delta"))
-                                        .and_then(|d| d.get("content"))
-                                        .and_then(Value::as_str)
-                                    else {
-                                        continue;
-                                    };
-                                    if !piece.is_empty() {
-                                        produced = true;
-                                        yield Ok(piece.to_string());
+                    } else {
+                        let mut byte_stream = resp.bytes_stream();
+                        let mut buf: Vec<u8> = Vec::new();
+                        let mut produced = false;
+                        let mut end = AttemptEnd::Failed("模型未返回内容".into());
+                        'lines: loop {
+                            let next =
+                                tokio::time::timeout(Duration::from_secs(180), byte_stream.next())
+                                    .await;
+                            match next {
+                                Err(_) => {
+                                    end = AttemptEnd::Failed("TimeoutError: 读取超时".into());
+                                    break 'lines;
+                                }
+                                Ok(None) => break 'lines,
+                                Ok(Some(Err(e))) => {
+                                    end = AttemptEnd::Failed(format!("请求失败: {e}"));
+                                    break 'lines;
+                                }
+                                Ok(Some(Ok(bytes))) => {
+                                    buf.extend_from_slice(&bytes);
+                                    while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                                        let line = String::from_utf8_lossy(&buf[..pos])
+                                            .trim_end_matches('\r')
+                                            .to_string();
+                                        buf.drain(..=pos);
+                                        match parse_data_line(&line) {
+                                            Some(None) => {
+                                                end = AttemptEnd::Finished;
+                                                break 'lines;
+                                            }
+                                            Some(Some(piece)) => {
+                                                produced = true;
+                                                yield Ok(piece);
+                                            }
+                                            None => {}
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    if produced {
-                        break 'attempts;
-                    }
-                    if !last_error.starts_with("模型接口 HTTP") {
-                        last_error = "模型未返回内容".into();
+                        match end {
+                            AttemptEnd::Finished => {
+                                if produced {
+                                    return;
+                                }
+                                failure = Some("模型未返回内容".into());
+                            }
+                            AttemptEnd::Failed(reason) => {
+                                if produced {
+                                    if reason == "模型未返回内容" {
+                                        // 连接正常关闭且已经产出过内容，视为成功。
+                                        return;
+                                    }
+                                    yield Err(AppError::Llm(format!("模型输出中断: {reason}")));
+                                    return;
+                                }
+                                failure = Some(reason);
+                            }
+                        }
                     }
                 }
                 Err(e) => {
-                    last_error = if e.is_timeout() {
+                    failure = Some(if e.is_timeout() {
                         format!("TimeoutError: {e}")
                     } else {
                         format!("RequestError: {e}")
-                    };
+                    });
                 }
             }
-            if attempt < max_retries {
-                attempt += 1;
-                tokio::time::sleep(retry_wait).await;
-                continue 'attempts;
+            let Some(reason) = failure else {
+                return;
+            };
+            if attempt >= max_retries {
+                yield Err(AppError::Llm(reason));
+                return;
             }
-            break 'attempts;
-        }
-        if last_error.starts_with("模型接口 HTTP") {
-            yield Err(AppError::Llm(last_error));
+            attempt += 1;
+            tokio::time::sleep(retry_delay(attempt)).await;
         }
     };
     Ok(stream)
@@ -304,4 +368,31 @@ pub async fn complete(
         out.push_str(&piece?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_data_line, retry_delay, retryable_status};
+    use std::time::Duration;
+
+    #[test]
+    fn sse_lines_parse_content_done_and_ignore_noise() {
+        let line = r#"data: {"choices":[{"delta":{"content":"你好"}}]}"#;
+        assert_eq!(parse_data_line(line), Some(Some("你好".into())));
+        assert_eq!(parse_data_line("data: [DONE]"), Some(None));
+        assert_eq!(parse_data_line("data: {\"choices\":[]}"), None);
+        assert_eq!(parse_data_line(": keep-alive"), None);
+        assert_eq!(parse_data_line("data: not-json"), None);
+    }
+
+    #[test]
+    fn transient_statuses_retry_with_backoff() {
+        assert!(retryable_status(429));
+        assert!(retryable_status(503));
+        assert!(!retryable_status(400));
+        assert!(!retryable_status(401));
+        assert_eq!(retry_delay(1), Duration::from_secs(1));
+        assert_eq!(retry_delay(3), Duration::from_secs(4));
+        assert_eq!(retry_delay(9), Duration::from_secs(8));
+    }
 }

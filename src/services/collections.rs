@@ -83,7 +83,7 @@ pub async fn aggregate_stream(
             "content": format!(
                 "合集名称：{}\n\n{}",
                 collection.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("未命名合集"),
-                context(collection, llm::transcript_limit(override_ai.as_ref())),
+                context(collection, llm::transcript_limit_for(&state.settings, override_ai.as_ref())),
             ),
         }),
     ];
@@ -111,7 +111,10 @@ pub async fn chat_stream(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("未命名合集"),
-        context(collection, llm::transcript_limit(override_ai.as_ref())),
+        context(
+            collection,
+            llm::transcript_limit_for(&state.settings, override_ai.as_ref())
+        ),
     );
     let mut conv: Vec<Value> = vec![json!({ "role": "system", "content": system })];
     for message in messages.iter().rev().take(10).rev() {

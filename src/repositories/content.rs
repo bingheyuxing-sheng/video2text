@@ -94,28 +94,29 @@ pub async fn save_feature(
 }
 
 /// 管理页用的缓存索引。只返回标题和地址，不带字幕正文。
+/// 直接让 SQLite 取出需要的字段，避免把每条完整 JSON 都读进内存再解析。
 pub async fn list_briefs(pool: &SqlitePool) -> Result<Vec<Value>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT url, content, updated_at FROM contents ORDER BY updated_at DESC LIMIT 500",
+        "SELECT url, \
+                json_extract(content, '$.title') AS title, \
+                json_extract(content, '$.author') AS author, \
+                updated_at \
+         FROM contents ORDER BY updated_at DESC LIMIT 500",
     )
     .fetch_all(pool)
     .await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let url: String = row.try_get("url")?;
-        let raw: String = row.try_get("content")?;
-        let content: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-        let title = content
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
+        let title: Option<String> = row.try_get("title").ok().flatten();
+        let author: Option<String> = row.try_get("author").ok().flatten();
+        let title = title
+            .unwrap_or_default()
             .chars()
             .take(80)
             .collect::<String>();
-        let author = content
-            .get("author")
-            .and_then(Value::as_str)
-            .unwrap_or("")
+        let author = author
+            .unwrap_or_default()
             .chars()
             .take(40)
             .collect::<String>();
@@ -132,13 +133,105 @@ pub async fn list_briefs(pool: &SqlitePool) -> Result<Vec<Value>, sqlx::Error> {
 /// 清除某个 URL 的全部内容/功能缓存，等价于 `store.clear`。
 pub async fn clear(pool: &SqlitePool, url: &str) -> Result<(), sqlx::Error> {
     let url = crate::urlnorm::cache_key(url);
+    let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM contents WHERE url = ?")
         .bind(&url)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM features WHERE url = ?")
         .bind(&url)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
+}
+
+/// 删除 `updated_at` 早于 `cutoff`（Unix 秒）的内容与功能缓存，返回删除的行数。
+pub async fn prune_older_than(pool: &SqlitePool, cutoff: f64) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let contents = sqlx::query("DELETE FROM contents WHERE updated_at < ?")
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    let features = sqlx::query("DELETE FROM features WHERE updated_at < ?")
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(contents + features)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    async fn pool() -> (SqlitePool, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("content.db");
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        crate::repositories::init(&pool).await.unwrap();
+        (pool, dir)
+    }
+
+    #[tokio::test]
+    async fn list_briefs_extracts_title_and_author_from_json() {
+        let (pool, _dir) = pool().await;
+        let content = serde_json::json!({
+            "url": "https://www.bilibili.com/video/BV1xx411c7mD",
+            "title": "标题",
+            "author": "作者",
+            "subtitles": [{"start": 0.0, "end": 1.0, "text": "不应读取"}],
+        });
+        save_content(&pool, &content).await.unwrap();
+        let briefs = list_briefs(&pool).await.unwrap();
+        assert_eq!(briefs.len(), 1);
+        assert_eq!(briefs[0]["title"], "标题");
+        assert_eq!(briefs[0]["author"], "作者");
+    }
+
+    #[tokio::test]
+    async fn prune_removes_only_old_rows() {
+        let (pool, _dir) = pool().await;
+        let url = "https://www.bilibili.com/video/BV1xx411c7mD";
+        save_content(
+            &pool,
+            &serde_json::json!({ "url": url, "title": "旧", "author": "" }),
+        )
+        .await
+        .unwrap();
+        save_feature(
+            &pool,
+            url,
+            "summary",
+            "k",
+            &serde_json::json!({"summary": "旧"}),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE contents SET updated_at = 100")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE features SET updated_at = 100")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let removed = prune_older_than(&pool, 200.0).await.unwrap();
+        assert_eq!(removed, 2);
+        assert!(get(&pool, url).await.unwrap().is_none());
+        assert!(get_feature(&pool, url, "summary", "k")
+            .await
+            .unwrap()
+            .is_none());
+    }
 }

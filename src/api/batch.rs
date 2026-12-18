@@ -4,10 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::response::sse::{KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::Json;
-use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -19,33 +17,9 @@ use crate::services::{downloader, extractor, Progress};
 use crate::sse;
 use crate::state::AppState;
 use crate::urlnorm;
+use crate::util::AbortOnDrop;
 
 const MAX_BATCH: usize = 200;
-
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-fn elapsed(t0: std::time::Instant) -> f64 {
-    format!("{:.1}", t0.elapsed().as_secs_f64())
-        .parse()
-        .unwrap_or_default()
-}
-
-fn sse_response(
-    stream: impl futures_util::Stream<Item = axum::response::sse::Event> + Send + 'static,
-) -> Response {
-    (
-        crate::sse::headers(),
-        Sse::new(stream.map(|ev| -> Result<_, std::convert::Infallible> { Ok(ev) }))
-            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))),
-    )
-        .into_response()
-}
 
 fn take_urls(body: &Value) -> AppResult<Vec<String>> {
     let raw = body
@@ -154,12 +128,100 @@ pub async fn resolve(
         )));
     }
     let mut series = Value::Null;
-    if urls.len() == 1 && urlnorm::platform_of(&urls[0]) == "bilibili" {
-        if let Ok(payload) = bilibili::list_episodes(&state.http, &urls[0]).await {
-            series = payload;
+    if urls.len() == 1 {
+        let platform = urlnorm::platform_of(&urls[0]);
+        if platform == "bilibili" {
+            if let Ok(payload) =
+                bilibili::list_episodes(&state.settings, &state.http, &urls[0]).await
+            {
+                series = payload;
+            }
+        }
+        // 单条视频也返回一份单集列表，前端统一弹出选集面板（单集/合集走同一界面）。
+        if series.is_null() && matches!(platform, "bilibili" | "douyin") {
+            series = single_series(&state, &urls[0]).await;
         }
     }
     Ok(Json(json!({ "urls": urls, "series": series })))
+}
+
+/// 单条非合集视频的选集壳：尽量取标题、作者、封面与时长，失败时退化成链接本身。
+async fn single_series(state: &AppState, url: &str) -> Value {
+    let mut title = String::new();
+    let mut author = String::new();
+    let mut cover = String::new();
+    let mut duration: i64 = 0;
+    if let Ok(Some(cached)) = crate::repositories::content::get(&state.db, url).await {
+        let content = &cached.content;
+        title = content
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        author = content
+            .get("author")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        cover = content
+            .get("cover")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        duration = content
+            .get("duration")
+            .and_then(Value::as_i64)
+            .unwrap_or_default();
+    }
+    if title.is_empty() {
+        if let Ok(Ok(info)) = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            crate::integrations::bibigpt::content_info(&state.http, url),
+        )
+        .await
+        {
+            title = info
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            author = info
+                .get("author")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            cover = info
+                .get("cover")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            duration = info
+                .get("duration")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
+        }
+    }
+    let episode_title = if title.is_empty() {
+        url.to_string()
+    } else {
+        title.clone()
+    };
+    json!({
+        "bvid": "",
+        "title": title,
+        "author": author,
+        "cover": cover,
+        "duration": duration,
+        "episodes": [{
+            "page": 1,
+            "cid": 0,
+            "title": episode_title,
+            "duration": duration,
+            "bvid": "",
+            "url": urlnorm::stable_url(url),
+            "section": "",
+        }],
+    })
 }
 
 /// POST /api/v1/videos/episodes —— 某个 B 站视频的选集。
@@ -174,7 +236,9 @@ pub async fn episodes(
     if urlnorm::platform_of(&url) != "bilibili" {
         return Err(AppError::InvalidInput("只有哔哩哔哩视频有选集".into()));
     }
-    Ok(Json(bilibili::list_episodes(&state.http, &url).await?))
+    Ok(Json(
+        bilibili::list_episodes(&state.settings, &state.http, &url).await?,
+    ))
 }
 
 async fn transcribe_one(
@@ -195,11 +259,10 @@ async fn transcribe_one(
             }
         }
     }
-    let mut content = extractor::extract(&state.http, &url, &cookie).await?;
+    let mut content = extractor::extract(&state, &url, &cookie).await?;
     let _ = crate::repositories::content::save_content(&state.db, &content).await;
     if !has_subs(&content) {
-        content =
-            extractor::transcribe_if_needed(&state.http, content, Some(&progress), &cookie).await;
+        content = extractor::transcribe_if_needed(&state, content, Some(&progress), &cookie).await;
     }
     if !has_subs(&content) {
         let message = content
@@ -306,10 +369,10 @@ pub async fn transcripts(
         yield sse::event("done", json!({
             "ok": ok,
             "failed": failed,
-            "elapsed": elapsed(t0),
+            "elapsed": sse::elapsed_since(t0),
         }));
     };
-    Ok(sse_response(stream))
+    Ok(sse::response(stream))
 }
 
 fn download_owner(path: &str) -> Option<&str> {
@@ -456,15 +519,15 @@ pub async fn download_batch(
                 "message": format!("正在下载 {}/{} · {label}", index + 1, total),
             }));
             let (tx, mut rx) = mpsc::unbounded_channel::<(String, i64, String)>();
-            let http = state.http.clone();
             let task_url = url.clone();
             let task_kind = kind.to_string();
             let lock_state = state.clone();
+            let task_state = state.clone();
             let lock_key = format!("{url}|download|{kind}");
             let mut task = AbortOnDrop(tokio::spawn(async move {
                 let lock = lock_state.lock_for(&lock_key).clone();
                 let _guard = lock.lock().await;
-                downloader::prepare(&http, &task_url, &task_kind, refresh, Some(&tx)).await
+                downloader::prepare(&task_state, &task_url, &task_kind, refresh, Some(&tx)).await
             }));
             let mut open = true;
             let result = loop {
@@ -537,6 +600,9 @@ pub async fn download_batch(
                 "detail": "正在打包…",
                 "message": format!("正在把 {ok} 个文件打包…"),
             }));
+            // 同一部剧集的分集共用 pack.zip，两个请求同时打包会互相截断，按目标路径排队。
+            let pack_lock = state.lock_for(&format!("{dest}|pack")).clone();
+            let _pack_guard = pack_lock.lock().await;
             match write_zip(&dest, &packed).await {
                 Ok(size) => {
                     archive = json!({
@@ -568,11 +634,11 @@ pub async fn download_batch(
         yield sse::event("done", json!({
             "ok": ok,
             "failed": failed,
-            "elapsed": elapsed(t0),
+            "elapsed": sse::elapsed_since(t0),
             "archive": archive,
         }));
     };
-    Ok(sse_response(stream))
+    Ok(sse::response(stream))
 }
 
 #[cfg(test)]

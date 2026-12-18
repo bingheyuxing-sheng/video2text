@@ -111,13 +111,58 @@ fn is_executable(path: &std::path::Path) -> bool {
             .unwrap_or(false)
 }
 
-/// 判断可执行文件是否在 PATH 中（不启动进程）。
-pub fn tool_exists(name: &str) -> bool {
+/// 在 PATH 中查找可执行文件并返回完整路径（不启动子进程）。
+pub fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
     if name.contains('/') {
-        return is_executable(std::path::Path::new(name));
+        let path = std::path::Path::new(name);
+        return is_executable(path).then(|| path.to_path_buf());
     }
     std::env::var("PATH")
         .unwrap_or_default()
         .split(':')
-        .any(|dir| is_executable(&std::path::Path::new(dir).join(name)))
+        .map(|dir| std::path::Path::new(dir).join(name))
+        .find(|path| is_executable(path))
+}
+
+/// 判断可执行文件是否在 PATH 中（不启动进程）。
+pub fn tool_exists(name: &str) -> bool {
+    find_in_path(name).is_some()
+}
+
+/// 句柄被丢弃时中止后台任务：客户端断开后不留下没人收的下载/转写。
+pub struct AbortOnDrop<T>(pub tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 临时文件的守卫：没换到正式名字之前被取消或出错，就把半成品删掉。
+/// 大文件下载中断后不会在 static/downloads 里留下没人认领的碎片。
+pub struct TempFileGuard {
+    path: std::path::PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            armed: true,
+        }
+    }
+
+    /// 文件已经换到正式位置，别删。
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }

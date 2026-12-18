@@ -7,14 +7,19 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::error::{AppError, AppResult};
 use crate::integrations::{bilibili, UA};
+use crate::state::AppState;
 
 pub const ROOT: &str = "static/downloads";
 
 /// 解析可下载的音视频流地址，对应 `downloader._streams`。
-pub async fn streams(http: &reqwest::Client, url: &str) -> AppResult<Value> {
+pub async fn streams(
+    settings: &crate::config::Settings,
+    http: &reqwest::Client,
+    url: &str,
+) -> AppResult<Value> {
     let bvid = crate::urlnorm::bvid_of(url)
         .ok_or_else(|| AppError::UnsupportedPlatform("目前仅支持哔哩哔哩视频下载".into()))?;
-    let (play, data) = bilibili::playurl(http, url).await?;
+    let (play, data) = bilibili::playurl(settings, http, url).await?;
     let dash = play.get("dash").cloned().unwrap_or(Value::Null);
     let videos = dash
         .get("video")
@@ -132,6 +137,22 @@ fn dash_urls(item: &Value) -> Vec<String> {
     urls
 }
 
+/// 下载目录已达上限时拒绝新的下载，避免在后台回收周期之外把磁盘写满。
+fn ensure_download_quota(settings: &crate::config::Settings) -> AppResult<()> {
+    let max_mb = settings.disk_downloads_max_mb;
+    if max_mb == 0 {
+        return Ok(());
+    }
+    let max_bytes = max_mb.saturating_mul(1024 * 1024);
+    let used = crate::services::disk_governor::directory_bytes(std::path::Path::new(ROOT));
+    if used >= max_bytes {
+        return Err(AppError::ToolExecution(
+            "下载目录已达容量上限，请在管理页清理旧文件或调大 DISK_DOWNLOADS_MAX_MB".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn download_file(
     http: &reqwest::Client,
     url: &str,
@@ -230,6 +251,7 @@ fn with_scratch(cmd: &mut tokio::process::Command) -> &mut tokio::process::Comma
 async fn merge(video_path: &str, audio_path: &str, out_path: &str) -> AppResult<()> {
     let mut cmd = tokio::process::Command::new("ffmpeg");
     with_scratch(&mut cmd);
+    cmd.kill_on_drop(true);
     let output = cmd
         .args([
             "-hide_banner",
@@ -291,18 +313,20 @@ fn report(progress: Option<&UnboundedSender<(String, i64, String)>>, pct: i64, m
 
 /// 生成可下载文件，返回 {url, filename, size, title}。
 pub async fn prepare(
-    http: &reqwest::Client,
+    state: &AppState,
     url: &str,
     kind: &str,
     refresh: bool,
     progress: Option<&UnboundedSender<(String, i64, String)>>,
 ) -> AppResult<Value> {
+    let http = &state.http;
+    let settings = &state.settings;
     let url = crate::integrations::bibigpt::expand_url(http, url).await;
     if crate::urlnorm::platform_of(&url) == "douyin" {
-        return prepare_douyin(http, &url, kind, refresh, progress).await;
+        return prepare_douyin(state, &url, kind, refresh, progress).await;
     }
     let kind = if kind == "audio" { "audio" } else { "video" };
-    let info = streams(http, &url).await?;
+    let info = streams(settings, http, &url).await?;
     let bvid = info["bvid"].as_str().unwrap_or("").to_string();
     let safe_id: String = bvid
         .chars()
@@ -332,7 +356,10 @@ pub async fn prepare(
         }
     }
 
+    ensure_download_quota(settings)?;
     let tmp = crate::util::work_tempdir().map_err(|e| AppError::Internal(e.to_string()))?;
+    // 真正落盘的部分才占下载名额，命中缓存时不会被排队拖慢。
+    let _slot = crate::services::acquire_download_slot(state).await?;
     let report = |stage: &str, pct: i64, message: &str| {
         if let Some(tx) = progress {
             let _ = tx.send((stage.to_string(), pct, message.to_string()));
@@ -395,24 +422,39 @@ pub async fn prepare(
 }
 
 /// 先写入旁边的临时文件，完成后再换名，避免中断后留下半截文件被当成已下载。
+/// 临时名带随机后缀：两个请求同时下载同一视频时也不会写进同一个 .part。
 async fn publish_file(src: &str, dest: &str) -> AppResult<()> {
-    let partial = format!("{dest}.part");
-    let _ = tokio::fs::remove_file(&partial).await;
-    tokio::fs::copy(src, &partial).await?;
-    if tokio::fs::rename(&partial, dest).await.is_err() {
-        tokio::fs::copy(&partial, dest).await?;
-        let _ = tokio::fs::remove_file(&partial).await;
+    let dest_path = std::path::Path::new(dest);
+    let parent = dest_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let stem = dest_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let partial = parent.join(format!(".{stem}.{}.part", uuid::Uuid::new_v4().simple()));
+    let mut guard = crate::util::TempFileGuard::new(partial.clone());
+    if let Err(err) = tokio::fs::copy(src, &partial).await {
+        return Err(err.into());
     }
+    if tokio::fs::rename(&partial, dest).await.is_err() {
+        let copied = tokio::fs::copy(&partial, dest).await;
+        copied?;
+    }
+    guard.disarm();
     Ok(())
 }
 
 async fn prepare_douyin(
-    http: &reqwest::Client,
+    state: &AppState,
     url: &str,
     kind: &str,
     refresh: bool,
     progress: Option<&UnboundedSender<(String, i64, String)>>,
 ) -> AppResult<Value> {
+    let http = &state.http;
+    let settings = &state.settings;
     let kind = if kind == "audio" { "audio" } else { "video" };
     report(progress, 6, "正在解析抖音作品…");
     let target = crate::integrations::douyin_cdp::resolve_target(url).await?;
@@ -467,8 +509,12 @@ async fn prepare_douyin(
 
     let have_video = video_ready;
     if refresh || !have_video {
+        ensure_download_quota(settings)?;
+        // 抓原片要开浏览器、写同一个视频文件，串行执行，避免两个请求互相覆盖。
+        let _slot = crate::services::acquire_download_slot(state).await?;
         report(progress, 18, "正在打开抖音页面并抓取视频流…");
         let saved = crate::integrations::douyin_cdp::save_video(
+            settings,
             http,
             url,
             std::path::Path::new(&video_path),
@@ -516,6 +562,7 @@ const MIN_BYTES: u64 = 30_000;
 async fn extract_audio(video: &str, audio: &str) -> AppResult<()> {
     let mut cmd = tokio::process::Command::new("ffmpeg");
     with_scratch(&mut cmd);
+    cmd.kill_on_drop(true);
     let output = cmd
         .args([
             "-hide_banner",

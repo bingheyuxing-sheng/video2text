@@ -7,28 +7,30 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::config::settings;
+use crate::config::Settings;
 use crate::domain::video::{empty_content, remote_chapters};
 use crate::error::{AppError, AppResult};
 use crate::integrations::{bibigpt, bilibili, ytdlp};
 use crate::services::{asr, Progress};
+use crate::state::AppState;
 
 fn content_id_re() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| regex::Regex::new(r"bibigpt\.cn/content/([0-9a-f-]{36})").unwrap())
 }
 
-fn platform_cookie(platform: &str, override_cookie: &str) -> String {
+fn platform_cookie(platform: &str, override_cookie: &str, settings: &Settings) -> String {
     if !override_cookie.is_empty() {
         return override_cookie.to_string();
     }
     match platform {
-        "douyin" => settings().douyin_cookie.clone(),
-        _ => settings().bilibili_cookie.clone(),
+        "douyin" => settings.douyin_cookie.clone(),
+        _ => settings.bilibili_cookie.clone(),
     }
 }
 
-pub async fn extract(http: &reqwest::Client, url: &str, cookie: &str) -> AppResult<Value> {
+pub async fn extract(state: &AppState, url: &str, cookie: &str) -> AppResult<Value> {
+    let http = &state.http;
     let url = bibigpt::expand_url(http, url).await;
 
     // 支持内容页链接：/content/<uuid>
@@ -44,10 +46,10 @@ pub async fn extract(http: &reqwest::Client, url: &str, cookie: &str) -> AppResu
     }
 
     let platform = crate::urlnorm::platform_of(&url);
-    let cookie = platform_cookie(platform, cookie);
+    let cookie = platform_cookie(platform, cookie, &state.settings);
     match platform {
-        "bilibili" => extract_bilibili(http, &url, &cookie).await,
-        "douyin" => extract_douyin(http, &url, &cookie).await,
+        "bilibili" => extract_bilibili(state, &url, &cookie).await,
+        "douyin" => extract_douyin(state, &url, &cookie).await,
         _ => Err(AppError::UnsupportedPlatform(
             "目前支持哔哩哔哩（bilibili.com / b23.tv）与抖音（v.douyin.com / douyin.com）视频链接"
                 .into(),
@@ -55,11 +57,13 @@ pub async fn extract(http: &reqwest::Client, url: &str, cookie: &str) -> AppResu
     }
 }
 
-async fn extract_douyin(http: &reqwest::Client, url: &str, cookie: &str) -> AppResult<Value> {
+async fn extract_douyin(state: &AppState, url: &str, cookie: &str) -> AppResult<Value> {
+    let http = &state.http;
+    let settings = &state.settings;
     let canonical = crate::urlnorm::cache_key(url);
     let mut content = empty_content(&canonical, "douyin");
 
-    if settings().reuse_remote_cache {
+    if settings.reuse_remote_cache {
         match tokio::time::timeout(Duration::from_secs(4), from_remote_cache(http, url)).await {
             Ok(Ok(remote)) if has_title(&remote) => {
                 content = remote;
@@ -93,7 +97,7 @@ async fn extract_douyin(http: &reqwest::Client, url: &str, cookie: &str) -> AppR
     if !has_title(&content)
         || (subtitles_of(&content).is_empty() && play_url.is_empty() && audio_url.is_empty())
     {
-        match crate::integrations::douyin_cdp::probe(url).await {
+        match crate::integrations::douyin_cdp::probe(settings, url).await {
             Ok(probed) if !has_title(&content) && has_title(&probed) => content = probed,
             Ok(probed) => {
                 for key in ["playUrl", "audioUrl"] {
@@ -127,17 +131,19 @@ async fn extract_douyin(http: &reqwest::Client, url: &str, cookie: &str) -> AppR
     ))
 }
 
-async fn extract_bilibili(http: &reqwest::Client, url: &str, cookie: &str) -> AppResult<Value> {
+async fn extract_bilibili(state: &AppState, url: &str, cookie: &str) -> AppResult<Value> {
+    let http = &state.http;
+    let settings = &state.settings;
     // 官方接口和参考站同时请求。任一端已经带上标题和字幕就立刻返回，
     // 不再等另一端（参考站慢或超时时，这条路径会从几十秒变成一次 B 站往返）。
-    let native_fut = bilibili::bili_native(http, url);
+    let native_fut = bilibili::bili_native(settings, http, url);
     let page_no = crate::urlnorm::page_of(url);
     let remote_fut = async {
         // 参考站缓存不区分分 P，第 2 集及以后不能拿第 1 集的字幕来充数。
         if page_no > 1 {
             return Err(AppError::ExternalService("分集不使用整片缓存".into()));
         }
-        if !settings().reuse_remote_cache {
+        if !settings.reuse_remote_cache {
             return Err(AppError::ExternalService("已关闭参考站缓存".into()));
         }
         match tokio::time::timeout(Duration::from_secs(4), from_remote_cache(http, url)).await {
@@ -356,7 +362,7 @@ async fn from_remote_cache(http: &reqwest::Client, url: &str) -> AppResult<Value
 
 /// 无字幕时转写：云端优先、本地兜底；失败静默返回原内容（与 Python 一致）。
 pub async fn transcribe_if_needed(
-    http: &reqwest::Client,
+    state: &AppState,
     mut content: Value,
     progress: Option<&UnboundedSender<Progress>>,
     cookie: &str,
@@ -364,6 +370,7 @@ pub async fn transcribe_if_needed(
     if !subtitles_of(&content).is_empty() {
         return content;
     }
+    let settings = &state.settings;
     let url = content
         .get("url")
         .and_then(Value::as_str)
@@ -374,12 +381,13 @@ pub async fn transcribe_if_needed(
         .and_then(Value::as_str)
         .unwrap_or_else(|| crate::urlnorm::platform_of(&url))
         .to_string();
-    let cookie = platform_cookie(&platform, cookie);
+    let cookie = platform_cookie(&platform, cookie, settings);
 
     // 本机 whisper 直接拉 B 站音轨，比先走 yt-dlp 再上传云端快一个数量级。
     // 失败原因写回 asrError，避免接口把超时、进程崩溃都说成「没有人声」。
     let mut asr_error = String::new();
-    let local_ready = asr::whisper_cli_path().is_some() && asr::find_ggml_model().is_some();
+    let local_ready =
+        asr::whisper_cli_path(settings).is_some() && asr::find_ggml_model(settings).is_some();
     if local_ready {
         let media_url = content
             .get("audioUrl")
@@ -393,9 +401,9 @@ pub async fn transcribe_if_needed(
             })
             .unwrap_or("")
             .to_string();
-        let mut whisper_result = asr::whisper_cpp(http, &url, &cookie, progress, &media_url).await;
+        let mut whisper_result = asr::whisper_cpp(state, &url, &cookie, progress, &media_url).await;
         if platform == "douyin" && !matches!(whisper_result, Ok(ref subs) if !subs.is_empty()) {
-            if let Ok(probed) = crate::integrations::douyin_cdp::probe(&url).await {
+            if let Ok(probed) = crate::integrations::douyin_cdp::probe(settings, &url).await {
                 let retry_url = probed
                     .get("audioUrl")
                     .and_then(Value::as_str)
@@ -419,7 +427,7 @@ pub async fn transcribe_if_needed(
                         let _ = tx.send((40, "音轨地址失效，正在重新抓取…".into(), None));
                     }
                     whisper_result =
-                        asr::whisper_cpp(http, &url, &cookie, progress, &retry_url).await;
+                        asr::whisper_cpp(state, &url, &cookie, progress, &retry_url).await;
                 }
             }
         }
@@ -427,7 +435,7 @@ pub async fn transcribe_if_needed(
             Ok(subs) if !subs.is_empty() => {
                 content["subtitles"] = Value::Array(subs);
                 content["subtitleSource"] =
-                    Value::String(format!("asr:{}", asr::asr_model_label()));
+                    Value::String(format!("asr:{}", asr::asr_model_label(settings)));
                 return content;
             }
             Ok(_) => {
@@ -440,8 +448,8 @@ pub async fn transcribe_if_needed(
             Err(err) => asr_error = err.user_message(),
         }
     }
-    if platform != "douyin" && !settings().openai_api_key.is_empty() {
-        match asr::remote_whisper(http, &url, &cookie, progress).await {
+    if platform != "douyin" && !settings.openai_api_key.is_empty() {
+        match asr::remote_whisper(state, &url, &cookie, progress).await {
             Ok(subs) if !subs.is_empty() => {
                 content["subtitles"] = Value::Array(subs);
                 content["subtitleSource"] = Value::String("whisper".into());

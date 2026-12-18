@@ -4,8 +4,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
-use crate::util::{md5_prefix, now_ts};
-use unicode_normalization::UnicodeNormalization;
+use crate::util::md5_prefix;
 
 pub const TEMPLATES: &[&str] = &[
     "default",
@@ -251,14 +250,4 @@ pub fn clean_cookie(raw: Option<&Value>) -> String {
 pub fn chapter_key(mode: &str, language: &str, focus: &[String]) -> String {
     let joined = focus.join("|");
     format!("{mode}|{language}|{}", md5_prefix(joined.as_bytes(), 8))
-}
-
-/// 合集条目时间戳辅助（保持与 Python 相同的浮点秒）。
-pub fn timestamp() -> f64 {
-    now_ts()
-}
-
-/// NFKC 归一化（供其他模块复用）。
-pub fn nfkc(s: &str) -> String {
-    s.nfkc().collect()
 }

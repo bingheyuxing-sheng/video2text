@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Extension, Path as AxPath, State};
-use axum::response::sse::{KeepAlive, Sse};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
@@ -23,27 +23,15 @@ use crate::sse;
 use crate::state::AppState;
 use crate::urlnorm;
 
-fn elapsed(t0: std::time::Instant) -> f64 {
-    format!("{:.1}", t0.elapsed().as_secs_f64())
-        .parse()
-        .unwrap_or_default()
-}
-
-fn sse_response(
-    stream: impl futures_util::Stream<Item = axum::response::sse::Event> + Send + 'static,
-) -> Response {
-    (
-        crate::sse::headers(),
-        Sse::new(stream.map(|ev| -> Result<_, std::convert::Infallible> { Ok(ev) }))
-            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))),
-    )
-        .into_response()
-}
-
-/// 合集不属于这台浏览器时按不存在处理，避免顺着 ID 探测别人的空间。
-async fn ensure_owner(state: &Arc<AppState>, id: &str, space: &str) -> AppResult<()> {
+/// 合集不属于这一页时按不存在处理。管理口令可以操作任意合集。
+async fn ensure_owner(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    id: &str,
+    space: &str,
+) -> AppResult<()> {
     match repo::owner_of(&state.db, id).await? {
-        Some(owner) if owner == space => Ok(()),
+        Some(owner) if owner == space || crate::api::auth::is_admin(state, headers) => Ok(()),
         _ => Err(AppError::NotFound("合集不存在".into())),
     }
 }
@@ -80,10 +68,11 @@ pub async fn create(
 /// GET /api/v1/collections/{id}
 pub async fn get_one(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Extension(space): Extension<SpaceId>,
     AxPath(id): AxPath<String>,
 ) -> AppResult<Response> {
-    ensure_owner(&state, &id, space.as_str()).await?;
+    ensure_owner(&state, &headers, &id, space.as_str()).await?;
     match repo::get_collection(&state.db, &id).await? {
         Some(c) => Ok(Json(c).into_response()),
         None => Err(AppError::NotFound("合集不存在".into())),
@@ -92,35 +81,58 @@ pub async fn get_one(
 
 /// DELETE /api/v1/collections/{id}
 ///
-/// 合集里的视频不再被其它合集引用时，一并清掉转写缓存和本机下载文件。
+/// 只删这一页的合集。管理页带 `X-Purge: 1` 时，才清掉不再被引用的转写缓存和下载文件。
 pub async fn delete(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Extension(space): Extension<SpaceId>,
     AxPath(id): AxPath<String>,
 ) -> AppResult<Json<Value>> {
-    ensure_owner(&state, &id, space.as_str()).await?;
-    let urls = repo::get_collection(&state.db, &id)
-        .await?
-        .and_then(|c| c.get("items").and_then(Value::as_array).cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|item| item.get("url").and_then(Value::as_str).map(str::to_string))
-        .collect::<Vec<_>>();
+    ensure_owner(&state, &headers, &id, space.as_str()).await?;
+    let purge = crate::api::auth::is_admin(&state, &headers)
+        && headers.get("x-purge").and_then(|value| value.to_str().ok()) == Some("1");
+    let urls = if purge {
+        repo::get_collection(&state.db, &id)
+            .await?
+            .and_then(|c| c.get("items").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|item| item.get("url").and_then(Value::as_str).map(str::to_string))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     repo::delete_collection(&state.db, &id).await?;
-    let still_used = repo::all_item_urls(&state.db).await?;
     let mut purged_urls = Vec::new();
-    for url in urls {
-        if still_used.contains(&url) {
-            continue;
+    let mut skipped_urls = Vec::new();
+    if purge {
+        let still_used = repo::all_item_urls(&state.db).await?;
+        for url in urls {
+            if still_used.contains(&url) {
+                continue;
+            }
+            if crate::api::videos::purge_cached_video(&state, &url).await {
+                purged_urls.push(url);
+            } else {
+                skipped_urls.push(url);
+            }
         }
-        crate::api::videos::purge_cached_video(&state, &url).await;
-        purged_urls.push(url);
     }
     Ok(Json(json!({
         "ok": true,
         "purged": purged_urls.len(),
         "purgedUrls": purged_urls,
+        "skipped": skipped_urls,
     })))
+}
+
+/// DELETE /api/v1/space —— 离开页面时丢掉这一页的合集。
+pub async fn drop_space(
+    State(state): State<Arc<AppState>>,
+    Extension(space): Extension<SpaceId>,
+) -> AppResult<Response> {
+    repo::delete_owner(&state.db, space.as_str()).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
 
 /// 合集条目的元信息，对应 `app._collection_item_meta`。
@@ -145,7 +157,7 @@ async fn item_meta(state: &Arc<AppState>, url: &str, cookie: &str) -> Value {
             });
         }
     }
-    let content = extractor::extract(&state.http, url, cookie)
+    let content = extractor::extract(state, url, cookie)
         .await
         .unwrap_or(Value::Null);
     json!({
@@ -237,7 +249,9 @@ pub async fn import_items(
         ));
     }
     // 同名合集只能被一个导入请求创建，避免并发导入各建一个同名合集。
-    let name_lock = state.lock_for(&format!("collection|{name}")).clone();
+    let name_lock = state
+        .lock_for(&format!("collection|{}|{name}", space.as_str()))
+        .clone();
     let _name_guard = name_lock.lock().await;
     let id = match repo::find_collection_by_name(&state.db, &name, space.as_str()).await? {
         Some(id) => id,
@@ -263,6 +277,7 @@ pub async fn import_items(
 /// POST /api/v1/collections/{id}/items
 pub async fn add_item(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Extension(space): Extension<SpaceId>,
     AxPath(id): AxPath<String>,
     Json(body): Json<Value>,
@@ -271,7 +286,7 @@ pub async fn add_item(
     if url.is_empty() {
         return Err(AppError::InvalidInput("没有识别到视频链接".into()));
     }
-    ensure_owner(&state, &id, space.as_str()).await?;
+    ensure_owner(&state, &headers, &id, space.as_str()).await?;
     if repo::get_collection(&state.db, &id).await?.is_none() {
         return Err(AppError::NotFound("合集不存在".into()));
     }
@@ -305,11 +320,12 @@ pub async fn add_item(
 /// DELETE /api/v1/collections/{id}/items
 pub async fn remove_item(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Extension(space): Extension<SpaceId>,
     AxPath(id): AxPath<String>,
     Json(body): Json<Value>,
 ) -> AppResult<Response> {
-    ensure_owner(&state, &id, space.as_str()).await?;
+    ensure_owner(&state, &headers, &id, space.as_str()).await?;
     let url = urlnorm::normalize_url(body.get("url").and_then(Value::as_str).unwrap_or(""));
     if url.is_empty() {
         return Err(AppError::InvalidInput("没有识别到视频链接".into()));
@@ -328,11 +344,12 @@ pub async fn remove_item(
 /// POST /api/v1/collections/{id}/summarize —— 批量总结 SSE。
 pub async fn summarize(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Extension(space): Extension<SpaceId>,
     AxPath(id): AxPath<String>,
     Json(body): Json<Value>,
 ) -> AppResult<Response> {
-    ensure_owner(&state, &id, space.as_str()).await?;
+    ensure_owner(&state, &headers, &id, space.as_str()).await?;
     let refresh = body
         .get("refresh")
         .and_then(Value::as_bool)
@@ -474,19 +491,20 @@ pub async fn summarize(
         }
         let _ = repo::save_collection_summary(&state.db, &id, &summary).await;
         yield sse::event("summary", json!({ "text": summary }));
-        yield sse::event("done", json!({ "elapsed": elapsed(t0) }));
+        yield sse::event("done", json!({ "elapsed": sse::elapsed_since(t0) }));
     };
-    Ok(sse_response(stream))
+    Ok(sse::response(stream))
 }
 
 /// POST /api/v1/collections/{id}/chat —— 合集问答 SSE。
 pub async fn chat(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Extension(space): Extension<SpaceId>,
     AxPath(id): AxPath<String>,
     Json(body): Json<Value>,
 ) -> AppResult<Response> {
-    ensure_owner(&state, &id, space.as_str()).await?;
+    ensure_owner(&state, &headers, &id, space.as_str()).await?;
     let messages = clean_messages(body.get("messages"));
     if messages.is_empty() {
         return Err(AppError::InvalidInput("请输入问题".into()));
@@ -523,5 +541,5 @@ pub async fn chat(
         }
         yield sse::done(None);
     };
-    Ok(sse_response(stream))
+    Ok(sse::response(stream))
 }

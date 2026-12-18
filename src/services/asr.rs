@@ -5,15 +5,16 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::config::settings;
+use crate::config::Settings;
 use crate::domain::opts::round2;
 use crate::error::{AppError, AppResult};
 use crate::integrations::{bilibili, ytdlp};
 use crate::services::Progress;
+use crate::state::AppState;
 
 /// 云端 Whisper：yt-dlp 取音频 → POST /audio/transcriptions。
 pub async fn remote_whisper(
-    http: &reqwest::Client,
+    state: &AppState,
     url: &str,
     cookie: &str,
     progress: Option<&UnboundedSender<Progress>>,
@@ -23,7 +24,11 @@ pub async fn remote_whisper(
     if let Some(tx) = progress {
         let _ = tx.send((52, "正在上传音频到云端转写…".into(), None));
     }
-    let base = settings().openai_base_url.trim_end_matches('/').to_string();
+    let cfg = &state.settings;
+    let base = cfg.openai_base_url.trim_end_matches('/').to_string();
+    // 走 /audio/transcriptions 时同样是打模型服务：本地 whisper-server 只有一路算力。
+    let local = crate::netguard::targets_local_host(&base);
+    let _slot = crate::services::acquire_model_slot(state, local).await?;
     let file_bytes = tokio::fs::read(&audio).await?;
     let file_name = std::path::Path::new(&audio)
         .file_name()
@@ -35,11 +40,12 @@ pub async fn remote_whisper(
         .map_err(|e| AppError::Internal(e.to_string()))?;
     let form = reqwest::multipart::Form::new()
         .part("file", part)
-        .text("model", settings().whisper_model.clone())
+        .text("model", cfg.whisper_model.clone())
         .text("response_format", "verbose_json");
-    let resp = http
+    let resp = state
+        .http
         .post(format!("{base}/audio/transcriptions"))
-        .bearer_auth(&settings().openai_api_key)
+        .bearer_auth(&cfg.openai_api_key)
         .multipart(form)
         .timeout(std::time::Duration::from_secs(600))
         .send()
@@ -59,8 +65,8 @@ pub async fn remote_whisper(
 }
 
 /// 定位 whisper-cli：环境变量/配置 → 项目 bin/ → PATH。
-pub fn whisper_cli_path() -> Option<String> {
-    let configured = settings().whisper_cli.trim().to_string();
+pub fn whisper_cli_path(settings: &Settings) -> Option<String> {
+    let configured = settings.whisper_cli.trim().to_string();
     if !configured.is_empty() {
         return Some(configured);
     }
@@ -96,8 +102,8 @@ fn find_model_family(family: &str) -> Option<std::path::PathBuf> {
 }
 
 /// whisper-cli 是否链上了 CUDA 后端。有 3060 时用它跑更大的模型。
-pub fn whisper_cuda_ready() -> bool {
-    let Some(cli) = whisper_cli_path() else {
+pub fn whisper_cuda_ready(settings: &Settings) -> bool {
+    let Some(cli) = whisper_cli_path(settings) else {
         return false;
     };
     let Ok(out) = std::process::Command::new("ldd").arg(&cli).output() else {
@@ -128,13 +134,13 @@ pub fn whisper_cuda_ready() -> bool {
 
 /// 查找 whisper.cpp 的 ggml 模型。
 /// 显卡可用且存在 large-v3-turbo 时优先用它：比 small 准，在 3060 上仍比 CPU small 快。
-pub fn find_ggml_model() -> Option<std::path::PathBuf> {
-    if whisper_cuda_ready() {
+pub fn find_ggml_model(settings: &Settings) -> Option<std::path::PathBuf> {
+    if whisper_cuda_ready(settings) {
         if let Some(path) = find_model_family("large-v3-turbo") {
             return Some(path);
         }
     }
-    if let Some(path) = find_model_family(&settings().asr_model) {
+    if let Some(path) = find_model_family(&settings.asr_model) {
         return Some(path);
     }
     let dir = std::path::Path::new("models");
@@ -173,15 +179,32 @@ fn whisper_ld_library_path(cli: &str) -> Option<String> {
             }
         }
     }
-    const CANDIDATES: &[&str] = &[
-        "/home/bhyx/tools/cuda-root/usr/lib/x86_64-linux-gnu",
-        "/usr/lib/x86_64-linux-gnu",
-    ];
-    for dir in CANDIDATES {
-        if std::path::Path::new(dir).join("libcudart.so.12").is_file()
-            && !dirs.iter().any(|d| d == dir)
+    // 显式配置的额外运行库目录，优先级最高（支持多个路径用 ':' 分隔）。
+    if let Ok(extra) = std::env::var("WHISPER_LD_LIBRARY_PATH") {
+        for dir in extra.split(':').filter(|item| !item.is_empty()) {
+            if !dirs.iter().any(|existing| existing == dir) {
+                dirs.push(dir.to_string());
+            }
+        }
+    }
+    // 常见的 CUDA 安装位置，不再写死任何个人目录。
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for var in ["CUDA_HOME", "CUDA_PATH"] {
+        if let Ok(root) = std::env::var(var) {
+            let root = std::path::PathBuf::from(root);
+            candidates.push(root.join("lib64"));
+            candidates.push(root.join("lib/x86_64-linux-gnu"));
+            candidates.push(root.join("targets/x86_64-linux/lib"));
+        }
+    }
+    candidates.push(std::path::PathBuf::from("/usr/local/cuda/lib64"));
+    candidates.push(std::path::PathBuf::from("/usr/lib/x86_64-linux-gnu"));
+    for dir in candidates {
+        let dir_text = dir.to_string_lossy().into_owned();
+        if (dir.join("libcudart.so.12").is_file() || dir.join("libcudart.so").is_file())
+            && !dirs.iter().any(|existing| existing == &dir_text)
         {
-            dirs.push((*dir).to_string());
+            dirs.push(dir_text);
         }
     }
     if let Ok(current) = std::env::var("LD_LIBRARY_PATH") {
@@ -205,8 +228,8 @@ fn whisper_command(cli: &str) -> tokio::process::Command {
 }
 
 /// 给界面看的模型名，例如 `large-v3-turbo-q5_0`。
-pub fn asr_model_label() -> String {
-    find_ggml_model()
+pub fn asr_model_label(settings: &Settings) -> String {
+    find_ggml_model(settings)
         .and_then(|path| path.file_name().map(|s| s.to_string_lossy().into_owned()))
         .map(|name| {
             name.trim_start_matches("ggml-")
@@ -214,12 +237,12 @@ pub fn asr_model_label() -> String {
                 .to_string()
         })
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| settings().asr_model.clone())
+        .unwrap_or_else(|| settings.asr_model.clone())
 }
 
 /// 查找 silero VAD 模型（用于跳过音乐/静音，抑制重复幻觉）。
-pub fn find_vad_model() -> Option<std::path::PathBuf> {
-    let configured = settings().whisper_vad_model.trim().to_string();
+pub fn find_vad_model(settings: &Settings) -> Option<std::path::PathBuf> {
+    let configured = settings.whisper_vad_model.trim().to_string();
     if !configured.is_empty() {
         return Some(std::path::PathBuf::from(configured));
     }
@@ -235,8 +258,8 @@ pub fn find_vad_model() -> Option<std::path::PathBuf> {
     None
 }
 
-fn bili_ffmpeg_headers() -> String {
-    let cookie = settings().bilibili_cookie.replace(['\r', '\n'], "");
+fn bili_ffmpeg_headers(settings: &Settings) -> String {
+    let cookie = settings.bilibili_cookie.replace(['\r', '\n'], "");
     if cookie.is_empty() {
         String::new()
     } else {
@@ -269,19 +292,23 @@ fn parse_progress_line(line: &str) -> Option<i64> {
 
 /// 本地 whisper.cpp 转写：DASH/yt-dlp 取音频 → ffmpeg 转 WAV → whisper-cli。
 pub async fn whisper_cpp(
-    http: &reqwest::Client,
+    state: &AppState,
     url: &str,
     cookie: &str,
     progress: Option<&UnboundedSender<Progress>>,
     media_url: &str,
 ) -> AppResult<Vec<Value>> {
-    let cli = whisper_cli_path().ok_or_else(|| {
+    let settings = &state.settings;
+    let http = &state.http;
+    let cli = whisper_cli_path(settings).ok_or_else(|| {
         AppError::ToolExecution(
             "未找到 whisper-cli：请安装 whisper.cpp 并放到 bin/whisper-cli 或 PATH".into(),
         )
     })?;
-    let model = find_ggml_model()
+    let model = find_ggml_model(settings)
         .ok_or_else(|| AppError::ToolExecution("models/ 下缺少 ggml-*.bin 语音模型".into()))?;
+    // 识别是最吃显卡的一步：全进程只放行 ASR_WORKERS 个，排队超时快速返回。
+    let _slot = crate::services::acquire_asr_slot(state).await?;
     let tmp = crate::util::work_tempdir().map_err(|e| AppError::Internal(e.to_string()))?;
     let tmp_path = tmp.path().to_string_lossy().into_owned();
 
@@ -303,12 +330,12 @@ pub async fn whisper_cpp(
             Err(_) => false,
         }
     } else if crate::urlnorm::platform_of(url) == "bilibili" {
-        match bilibili::speech_audio_url(http, url).await {
+        match bilibili::speech_audio_url(settings, http, url).await {
             Ok(stream_url) if !stream_url.is_empty() => ytdlp::url_to_wav(
                 &stream_url,
                 &wav,
                 "https://www.bilibili.com",
-                &bili_ffmpeg_headers(),
+                &bili_ffmpeg_headers(settings),
             )
             .await
             .is_ok(),
@@ -322,7 +349,7 @@ pub async fn whisper_cpp(
         ytdlp::to_wav(&audio, &wav).await?;
     }
     let duration = ytdlp::probe_duration(&wav).await;
-    let cuda = whisper_cuda_ready();
+    let cuda = whisper_cuda_ready(settings);
     // CPU 上按半速估剩余时间；3060 上同一段音频大约快一个数量级。
     let eta = if cuda {
         (duration >= 30.0).then(|| (duration / 15.0).max(2.0))
@@ -348,7 +375,7 @@ pub async fn whisper_cpp(
         .min(8)
         .to_string();
     // VAD 会跳过音乐与静音段，避免长段非语音触发重复幻觉
-    let vad = find_vad_model();
+    let vad = find_vad_model(settings);
     let mut args: Vec<String> = vec![
         "-m".into(),
         model.to_string_lossy().into_owned(),
@@ -383,6 +410,8 @@ pub async fn whisper_cpp(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
+        // 请求被取消时连同子进程一起收掉，别留下还在占显存的孤儿进程。
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| AppError::ToolExecution(format!("无法运行 whisper-cli: {e}")))?;
 
@@ -438,6 +467,7 @@ pub async fn whisper_cpp(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| AppError::ToolExecution(format!("无法运行 whisper-cli: {e}")))?;
         let status = tokio::time::timeout(budget, child.wait())

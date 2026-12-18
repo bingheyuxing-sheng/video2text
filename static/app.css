@@ -1224,13 +1224,20 @@ time, .ts, .pill, .ep-meta, .model-name, .progress, #series-count {
    -------------------------------------------------------------------------- */
 .collection { height: 100%; overflow: auto; padding: 24px 28px 56px; }
 .collection h2 {
-  margin: 0 0 8px;
+  margin: 0;
+  flex: 1;
+  min-width: 0;
   font-family: var(--font-serif);
   font-weight: 400;
   font-size: 30px;
   line-height: 1.2;
   letter-spacing: normal;
 }
+.collection .dialog-head { align-items: flex-start; gap: 16px; border-bottom: 0; padding-bottom: 0; }
+.collection .dialog-head .tool-group { margin-top: 6px; }
+.tool.danger { color: var(--red); }
+.item .text-btn { color: var(--muted); font-size: 12px; padding: 6px 4px; }
+.item .text-btn:hover { color: var(--red); }
 .item-list { display: flex; flex-direction: column; gap: 8px; margin: 0; }
 .fold {
   margin: 14px 0 4px;

@@ -35,11 +35,39 @@ cargo build --release
 
 开发模式：`cargo run`。打开 http://127.0.0.1:8000 ，也支持 `?url=<视频链接>` 自动提取。
 
-监听 `0.0.0.0` 时，提取、总结和下载对访问者开放。删除转写缓存、下载文件和合集在独立页面 `/manage`，需要管理口令：设置 `APP_TOKEN`，或在首次启动后查看 `data/app.token`。只在 `127.0.0.1` 监听且没有 `APP_TOKEN` 时，打开 `/manage` 也不需要口令。页面里填写的模型地址必须是公网 https；本机模型写在 `.env` 的 `OPENAI_BASE_URL`。
+监听 `0.0.0.0` 时，提取、总结和下载对访问者开放。合集只属于当前这一页，刷新后清空，别的电脑看不到。模型配置保存在浏览器里，刷新还在。清空转写缓存和下载文件在 `/manage`，需要管理口令：设置 `APP_TOKEN`，或在首次启动后查看 `data/app.token`。只在 `127.0.0.1` 监听且没有 `APP_TOKEN` 时，打开 `/manage` 也不需要口令。页面里填写的模型地址必须是公网 https；本机模型写在 `.env` 的 `OPENAI_BASE_URL`。
+
+> **部署定位（单用户自托管）**：本服务按单用户自托管设计。`static/downloads`、`static/shots` 下的下载文件与截图可通过 `/static/...` 直接访问，转写与总结缓存为所有访客共享；合集已按浏览器空间（`X-Space`）隔离。默认已启用按客户端限流（`RATE_LIMIT_PER_MINUTE`）、CSP 等安全响应头、错误细节脱敏、出站地址解析校验与并发闸门排队超时。若需要暴露到公网，请在反向代理层增加访问控制并设置 `TRUST_PROXY=1`，同时按需调低限流阈值与磁盘上限。
 
 右上角齿轮可配置任意 OpenAI 兼容模型（接口地址 / API Key / 模型名）。配置只保存在浏览器 `localStorage`，生成内容时随请求临时传给本地服务使用，不写入服务器、不落盘；也可以继续用 `.env` 配置全局默认模型。
 
 总结模板设置保存在浏览器 `video2text.summary.options`，文字稿与各功能结果缓存在本地 sqlite。
+
+## 磁盘治理
+
+服务启动时会自动回收一次 `static/downloads` 与 Chrome profile（`DY_PROFILE`，默认 `data/dy-chrome-profile`），之后按间隔定期回收；`/manage` 的原手动清理入口（按视频删除缓存和文件、删除合集时清理）保持不变，可继续随时使用。
+
+策略通过环境变量或项目根 `.env` 调整，默认值如下：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `DISK_DOWNLOADS_TTL_HOURS` | `168`（7 天） | `static/downloads` 顶层视频/批次目录超过该时间未更新即清理 |
+| `DISK_DOWNLOADS_MAX_MB` | `2048`（2 GiB） | 下载目录总量上限；超限时先删最旧条目，直到不超过上限 |
+| `DISK_PROFILE_TTL_HOURS` | `336`（14 天） | Chrome profile 整体超过该时间无任何文件更新则整体回收（浏览器下次会自动重建）；活跃时仅清理过期缓存文件 |
+| `DISK_PROFILE_MAX_MB` | `512` | Chrome profile 总量上限；超限时按最旧优先淘汰缓存文件，保留 Cookie/登录数据与配置，极端情况下才整体回收 |
+| `DISK_CLEANUP_INTERVAL_MINUTES` | `60` | 后台周期回收间隔（分钟）；`0` 表示只在启动时回收一次 |
+| `CACHE_TTL_DAYS` | `30` | sqlite 中 `contents` / `features` 过期清理天数；`0` 表示不按时间清理 |
+
+时间按条目内最新文件修改时间计算；配置为 `0` 表示禁用该项 TTL 或上限限制。Chrome profile 正在被运行中的浏览器占用时，不会整体删除；回收结果会写入日志（`磁盘回收完成`）。下载目录达到 `DISK_DOWNLOADS_MAX_MB` 时会直接拒绝新的下载（返回明确提示），避免在后台回收周期之外把磁盘写满；缓存过期清理在启动时和每轮后台周期任务里执行。
+
+### 限流与反向代理
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `RATE_LIMIT_PER_MINUTE` | `60` | 每个客户端每分钟调用高成本接口（解析/转写/总结/翻译/下载/截图/合集写入与总结）的次数上限；`0` 表示不限 |
+| `TRUST_PROXY` | `0` | 设为 `1` 时信任 `X-Forwarded-For` / `X-Real-IP` 识别真实客户端 IP，并在 `X-Forwarded-Proto=https` 时给管理会话 Cookie 加 `Secure` |
+
+超出限流返回 `429` 与 `Retry-After`；下载、语音识别、模型调用排队都有超时，队列长时间繁忙时快速返回明确错误，不会无限挂起连接。登录失败限流按客户端 IP 统计并自动清理过期记录。
 
 ## 本地接口
 
@@ -76,7 +104,10 @@ cargo test
 覆盖内容：
 
 - `tests/behavior.rs`：以 `tests/fixtures/behavior.json`（从旧 Python 版运行时导出的行为夹具）为基准，断言 URL 规范化、总结选项清洗与变体键、章节解析与等分兜底、字幕解析/合并、平台识别、文稿截断、LLM 配置合并等纯逻辑逐字一致。
-- `tests/store_repo.rs`：内容/功能缓存读写、合集 CRUD 形状对齐，以及直接读取旧 `cache.db` 副本的历史数据兼容验证。
+- `tests/store_repo.rs`：内容/功能缓存读写、合集 CRUD 形状对齐、空间隔离、旧版数据库（无 `owner` / 无版本表）的迁移与兼容验证（测试内自建旧库，不再依赖本地 `cache.db`）。
+- `tests/router.rs`：路由级集成测试：管理口令 guard（Bearer / Cookie，含畸形 Cookie 片段）、会话 Cookie 的 `HttpOnly`/`SameSite=Strict`/`Secure` 标记、高成本接口每客户端限流与 `Retry-After`、安全响应头与健康检查脱敏、合集按 `X-Space` 隔离及 SSE 错误事件流。
+- `tests/llm_stream.rs`：用本地 mock HTTP 服务验证 LLM 流式客户端：429/5xx 退避重试后成功、持续失败返回明确错误、空完成（仅有 `[DONE]`）在重试耗尽后报错而非静默成功。
+- 其余单测覆盖：磁盘/缓存治理与 mtime 注入测试、netguard DNS 解析过滤、SSE 解析、配置解析、登录限流、特征缩放与 Prompt 逻辑等。
 
 ## 参考站点逆向
 
@@ -140,12 +171,12 @@ Nuxt 前端，接口在 `https://api.nowtext.ai`，请求/响应都用 AES-GCM �
 ```
 src/main.rs            服务入口：配置、日志、AppState、路由
 src/config.rs          运行配置（环境变量 → .env → 默认值）
-src/api/               HTTP 层：videos / ai / collections / media / health（SSE）
+src/api/               HTTP 层：videos / ai / collections / media / health / ratelimit（SSE、安全头、限流）
 src/domain/            纯逻辑：URL 规范化、字幕解析、章节兜底、参数清洗
-src/services/          业务编排：extractor / asr / llm / summarizer / features / collections / downloader / screenshots
-src/repositories/      sqlite 仓储：内容 + 总结/章节/翻译/文章 + 合集
-src/integrations/      外部集成：参考站 tRPC、B 站官方接口（WBI）、yt-dlp/ffmpeg
-static/                原生前端：播放器、文字稿、总结、章节、导图、双语、对话、文章
+src/services/          业务编排：extractor / asr / llm / summarizer / features{chapters,translate,polish,highlights,proofread,chat} / collections / downloader / screenshots / disk_governor
+src/repositories/      sqlite 仓储：内容 + 总结/章节/翻译/文章 + 合集（带版本号迁移）
+src/integrations/      外部集成：参考站 tRPC、B 站官方接口（WBI）、yt-dlp/ffmpeg、抖音无头浏览器 CDP
+static/                原生前端：播放器、文字稿、总结、章节、导图、双语、对话、文章（公共工具在 static/js/core.js）
 ```
 
 ## 文字稿流程
@@ -158,11 +189,11 @@ static/                原生前端：播放器、文字稿、总结、章节、
 
 ## 限制
 
-- 免费 LLM 通道（Pollinations）单次请求约 1.6 万字符，且同一 IP 一次只处理一个请求；本项目会按预算截取/分批（总结约 1.1 万字符，翻译每批 100 条且按字符预算切分），长视频建议配置 `OPENAI_API_KEY` 获得更完整、更稳定的结果。
+- 免费 LLM 通道单次请求约 1.6 万字符，且同一 IP 一次只处理一个请求；本项目会按预算截取/分批（总结约 1.1 万字符，翻译每批 100 条且按字符预算切分），长视频建议配置 `OPENAI_API_KEY` 获得更完整、更稳定的结果。
 - 免费通道较慢时翻译会分批回填并落盘；中断后再次点击「继续翻译」会从上次完成的位置续翻，不会重复消耗已完成的批次。
 - B 站新视频的官方字幕需要登录 Cookie；不配置时依赖本地 ASR 或参考站已有缓存。
 - 章节截图依赖 `ffmpeg` 和 B 站公开视频流；充电视频、地区限制视频或已删除视频可能取流失败，失败时该章节不显示缩略图。
-- 下载默认选择 720p 以内的最高画质，文件缓存在 `static/downloads/<bvid>/`；长视频会占用较多磁盘，可在不需要时手动清理。
+- 下载默认选择 720p 以内的最高画质，文件缓存在 `static/downloads/<bvid>/`；长视频会占用较多磁盘，默认 7 天过期且总量不超过 2 GiB，策略见「磁盘治理」，也可在 `/manage` 手动清理。
 - 手动字幕编辑仅保存在当前浏览器，不会写回参考站或 B 站；清理浏览器数据会丢失修改。
 - 合集批量总结会优先复用参考站已收录视频的公开总结；没有缓存时才本地转写并调用模型，因此新视频较多时耗时较长。合集数据保存在本地 sqlite，不上传。
 - 本地 ASR 使用 whisper.cpp：需要 `whisper-cli` 可执行文件（放在 `bin/whisper-cli` 或 PATH 中）、`models/ggml-*.bin` 语音模型（推荐 `ggml-small-q5_1.bin`，约 180MB），以及可选的 silero VAD 模型（`models/ggml-silero-v5.1.2.bin`，用于跳过音乐/静音、抑制重复幻觉）。`ASR_MODEL` 指定优先匹配的模型名，`WHISPER_CLI` / `WHISPER_VAD_MODEL` 可覆盖路径。缺少组件时健康检查会明确报告。

@@ -4,6 +4,8 @@
 
 # 运行时缓存
 cache.db
+cache.db-shm
+cache.db-wal
 *.log
 models/
 __pycache__/
@@ -23,3 +25,6 @@ venv/
 
 /target
 bin/
+
+# 本地工作区记忆
+.workbuddy/

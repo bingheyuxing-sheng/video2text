@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use crate::domain::opts::round2;
 use crate::error::{AppError, AppResult};
 use crate::integrations::{bilibili, douyin_cdp, UA};
+use crate::state::AppState;
 
 pub const ROOT: &str = "static/shots";
 
@@ -21,20 +22,20 @@ struct Source {
 }
 
 /// 选择截图用的视频。哔哩哔哩用 DASH 画面流，抖音用已下载原片，没有则先抓取。
-async fn stream_url(http: &reqwest::Client, url: &str) -> AppResult<Source> {
+async fn stream_url(state: &AppState, url: &str) -> AppResult<Source> {
     if let Some(bvid) = crate::urlnorm::bvid_of(url) {
-        return bilibili_source(http, url, &bvid).await;
+        return bilibili_source(state, url, &bvid).await;
     }
     if crate::urlnorm::platform_of(url) == "douyin" {
-        return douyin_source(http, url).await;
+        return douyin_source(state, url).await;
     }
     Err(AppError::UnsupportedPlatform(
         "目前支持哔哩哔哩和抖音视频截图".into(),
     ))
 }
 
-async fn bilibili_source(http: &reqwest::Client, url: &str, bvid: &str) -> AppResult<Source> {
-    let (play, _data) = bilibili::playurl(http, url).await?;
+async fn bilibili_source(state: &AppState, url: &str, bvid: &str) -> AppResult<Source> {
+    let (play, _data) = bilibili::playurl(&state.settings, &state.http, url).await?;
     let mut videos = play
         .get("dash")
         .and_then(|d| d.get("video"))
@@ -67,7 +68,8 @@ async fn bilibili_source(http: &reqwest::Client, url: &str, bvid: &str) -> AppRe
     })
 }
 
-async fn douyin_source(http: &reqwest::Client, url: &str) -> AppResult<Source> {
+async fn douyin_source(state: &AppState, url: &str) -> AppResult<Source> {
+    let http = &state.http;
     let target = douyin_cdp::resolve_target(url).await?;
     if target.note {
         return Err(AppError::UnsupportedPlatform(
@@ -79,7 +81,7 @@ async fn douyin_source(http: &reqwest::Client, url: &str) -> AppResult<Source> {
         if let Some(parent) = Path::new(&path).parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        douyin_cdp::save_video(http, url, Path::new(&path)).await?;
+        douyin_cdp::save_video(&state.settings, http, url, Path::new(&path)).await?;
     }
     if !file_ready(&path).await {
         return Err(AppError::ExternalService("没有拿到可截图的抖音视频".into()));
@@ -111,6 +113,7 @@ async fn grab(
     let headers = referer.map(|referer| format!("Referer: {referer}\r\nUser-Agent: {UA}\r\n"));
     let ss = format!("{:.3}", timestamp.max(0.1));
     let mut command = tokio::process::Command::new("ffmpeg");
+    command.kill_on_drop(true);
     command.args(["-hide_banner", "-loglevel", "error"]);
     if let Some(headers) = &headers {
         command.args(["-headers", headers]);
@@ -154,7 +157,7 @@ async fn grab(
 
 /// 按时间点抓取画面，对应 `shots.capture`。
 pub async fn capture(
-    http: &reqwest::Client,
+    state: &AppState,
     url: &str,
     timestamps: &[f64],
     refresh: bool,
@@ -176,7 +179,7 @@ pub async fn capture(
         return Ok(Vec::new());
     }
 
-    let source = stream_url(http, url).await?;
+    let source = stream_url(state, url).await?;
     let safe_id: String = source
         .id
         .chars()

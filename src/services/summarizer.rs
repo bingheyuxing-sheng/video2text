@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::config::Settings;
 use crate::domain::chapter;
 use crate::domain::opts::take_chars;
 use crate::domain::subtitle::Subtitle;
@@ -222,6 +223,7 @@ fn style_rules(opts: &Value, free_channel: bool) -> String {
 
 /// 对应 `summarizer.build_summary_messages`。
 pub fn build_summary_messages(
+    settings: &Settings,
     content: &Value,
     options: &Value,
     override_ai: Option<&Value>,
@@ -230,7 +232,7 @@ pub fn build_summary_messages(
         .get("template")
         .and_then(Value::as_str)
         .unwrap_or("default");
-    let free_channel = llm::resolve(override_ai).free_fallback;
+    let free_channel = llm::resolve_with(&llm::config_from(settings), override_ai).free_fallback;
     let template_text = if template == "default" && free_channel {
         DEFAULT_TEMPLATE_COMPACT
     } else {
@@ -271,7 +273,7 @@ pub fn build_summary_messages(
         ));
     }
     let subs = subtitles_of(content);
-    let transcript = build_transcript(&subs, llm::transcript_limit(override_ai));
+    let transcript = build_transcript(&subs, llm::transcript_limit_for(settings, override_ai));
     vec![
         json!({ "role": "system", "content": system }),
         json!({ "role": "user", "content": format!("{}\n\n字幕：\n{transcript}", meta(content)) }),
@@ -314,7 +316,7 @@ pub async fn stream_summary(
     options: &Value,
 ) -> Result<impl futures_util::Stream<Item = crate::error::AppResult<String>>, crate::error::AppError>
 {
-    let messages = build_summary_messages(content, options, override_ai.as_ref());
+    let messages = build_summary_messages(&state.settings, content, options, override_ai.as_ref());
     llm::stream_chat(state, messages, 0.4, 3, override_ai).await
 }
 
@@ -329,7 +331,10 @@ pub async fn generate_chapters(
     if subs.is_empty() {
         return Ok(Vec::new());
     }
-    let limit = 36000.min(llm::transcript_limit(override_ai.as_ref()));
+    let limit = 36000.min(llm::transcript_limit_for(
+        &state.settings,
+        override_ai.as_ref(),
+    ));
     let transcript = build_transcript(&subs, limit);
     let messages = vec![
         json!({ "role": "system", "content": format!("{CHAPTER_SYSTEM}\n4. {}", lang_instruction(language)) }),

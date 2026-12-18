@@ -4,7 +4,6 @@
 use serde_json::{json, Value};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::domain::subtitle;
@@ -29,6 +28,8 @@ async fn run_ytdlp(args: &[String], timeout_secs: u64) -> AppResult<String> {
     let scratch = crate::util::scratch_dir();
     let mut cmd = Command::new("yt-dlp");
     scratch_env(&mut cmd, &scratch);
+    // 请求被取消或超时时一起结束子进程。
+    cmd.kill_on_drop(true);
     cmd.args(["-P", &format!("temp:{}", scratch.display())])
         .args(args)
         .stdin(Stdio::null())
@@ -229,6 +230,10 @@ async fn download_caption(url: &str, ext: &str) -> AppResult<Vec<Value>> {
     crate::netguard::ensure_public_http(url).await?;
     let client = reqwest::Client::builder()
         .user_agent(UA)
+        .redirect(crate::netguard::redirect_policy())
+        .dns_resolver(std::sync::Arc::new(
+            crate::netguard::SafeResolver::public_only(),
+        ))
         .build()
         .map_err(|e| AppError::Internal(e.to_string()))?;
     let resp = client
@@ -286,6 +291,7 @@ pub async fn url_to_wav(
     crate::netguard::ensure_public_http(src_url).await?;
     let mut cmd = Command::new("ffmpeg");
     scratch_env(&mut cmd, &crate::util::scratch_dir());
+    cmd.kill_on_drop(true);
     cmd.arg("-y")
         .arg("-hide_banner")
         .arg("-loglevel")
@@ -319,6 +325,7 @@ pub async fn url_to_wav(
 pub async fn to_wav(src: &str, dst: &str) -> AppResult<()> {
     let mut cmd = Command::new("ffmpeg");
     scratch_env(&mut cmd, &crate::util::scratch_dir());
+    cmd.kill_on_drop(true);
     let output = cmd
         .args([
             "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", dst,
@@ -359,20 +366,4 @@ pub async fn probe_duration(path: &str) -> f64 {
             .unwrap_or(0.0),
         _ => 0.0,
     }
-}
-
-/// 生成 Netscape cookie 文件供外部工具使用（B 站域）。
-pub async fn bili_cookie_file(cookie: &str, tmp: &str) -> AppResult<Option<std::path::PathBuf>> {
-    if cookie.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(cookie_file(cookie, ".bilibili.com", tmp).await?))
-}
-
-// 保留给未来复用的写入接口（避免 dead_code 警告扩散）
-#[allow(dead_code)]
-async fn write_text(path: &std::path::Path, text: &str) -> AppResult<()> {
-    let mut fh = tokio::fs::File::create(path).await?;
-    fh.write_all(text.as_bytes()).await?;
-    Ok(())
 }

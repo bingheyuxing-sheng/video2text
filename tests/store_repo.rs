@@ -313,40 +313,161 @@ async fn forgetting_a_url_only_touches_the_collections_that_hold_it() {
     assert!(!used.contains("https://b.com/u1"));
 }
 
-/// 读取真实旧库副本，验证历史数据兼容。
+/// 构造与旧版结构一致的数据库（没有 app_meta / owner / 二级索引），验证迁移与历史数据兼容。
 #[tokio::test]
-async fn legacy_db_readable() {
-    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/cache.db");
-    if !std::path::Path::new(source).exists() {
-        return;
-    }
+async fn legacy_db_is_migrated_and_still_readable() {
     let dir = tempfile::tempdir().unwrap();
-    let copy = dir.path().join("cache.db");
-    std::fs::copy(source, &copy).unwrap();
-    let options =
-        SqliteConnectOptions::from_str(&format!("sqlite:{}?mode=rwc", copy.display())).unwrap();
+    let path = dir.path().join("legacy.db");
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
         .await
         .unwrap();
-    repositories::init(&pool).await.unwrap();
+    sqlx::query(
+        "CREATE TABLE contents (url TEXT PRIMARY KEY, content TEXT NOT NULL, summary TEXT DEFAULT '', chapters TEXT DEFAULT '[]', updated_at REAL NOT NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TABLE features (url TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (url, kind, key))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT NOT NULL, summary TEXT DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TABLE collection_items (collection_id TEXT NOT NULL, url TEXT NOT NULL, title TEXT DEFAULT '', author TEXT DEFAULT '', cover TEXT DEFAULT '', duration INTEGER DEFAULT 0, summary TEXT DEFAULT '', status TEXT DEFAULT 'pending', error TEXT DEFAULT '', added_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY (collection_id, url))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let url = "https://www.bilibili.com/video/BV1xx411c7mD";
+    sqlx::query("INSERT INTO contents(url, content, updated_at) VALUES(?, ?, ?)")
+        .bind(url)
+        .bind(serde_json::json!({ "url": url, "title": "旧视频", "author": "旧作者" }).to_string())
+        .bind(1000.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO collections(id, name, created_at, updated_at) VALUES('c1', '旧合集', 1, 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO collection_items(collection_id, url, title, added_at, updated_at) VALUES('c1', ?, '旧条目', 1, 1)",
+    )
+    .bind(url)
+    .execute(&pool)
+    .await
+    .unwrap();
 
-    let rows: Vec<(String,)> = sqlx::query_as("SELECT url FROM contents LIMIT 5")
-        .fetch_all(&pool)
+    repositories::init(&pool).await.unwrap();
+    // 再次初始化保持幂等，版本号停留在最新
+    repositories::init(&pool).await.unwrap();
+    assert_eq!(
+        repositories::schema_version(&pool).await.unwrap(),
+        repositories::LATEST_SCHEMA_VERSION
+    );
+
+    let cached = repositories::content::get(&pool, url)
+        .await
+        .unwrap()
+        .expect("旧库内容读取失败");
+    assert_eq!(cached.content["title"], "旧视频");
+    let collection = repositories::collection::get_collection(&pool, "c1")
+        .await
+        .unwrap()
+        .expect("旧合集读取失败");
+    assert_eq!(collection["items"][0]["title"], "旧条目");
+    // 管理页的索引查询在迁移后的旧库上可直接工作
+    let briefs = repositories::content::list_briefs(&pool).await.unwrap();
+    assert_eq!(briefs[0]["title"], "旧视频");
+}
+
+/// 两台浏览器的合集互不可见；管理列表仍能看到全部。
+#[tokio::test]
+async fn collections_stay_inside_their_own_space() {
+    let (pool, _dir) = temp_pool().await;
+    let left = "a".repeat(64);
+    let right = "b".repeat(64);
+    repositories::collection::create_collection(&pool, "甲", &left)
         .await
         .unwrap();
-    for (url,) in rows {
-        let cached = repositories::content::get(&pool, &url).await.unwrap();
-        assert!(cached.is_some(), "旧库内容读取失败: {url}");
-    }
-    let collections = repositories::collection::list_collections(&pool)
+    repositories::collection::create_collection(&pool, "乙", &right)
         .await
         .unwrap();
-    for item in collections.as_array().unwrap() {
-        let got = repositories::collection::get_collection(&pool, item["id"].as_str().unwrap())
-            .await
-            .unwrap();
-        assert!(got.is_some());
-    }
+    let seen = repositories::collection::list_collections_for(&pool, &left)
+        .await
+        .unwrap();
+    assert_eq!(seen.as_array().unwrap().len(), 1);
+    assert_eq!(seen[0]["name"], "甲");
+    let all = repositories::collection::list_collections(&pool)
+        .await
+        .unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    repositories::collection::delete_owner(&pool, &left)
+        .await
+        .unwrap();
+    let left_after = repositories::collection::list_collections_for(&pool, &left)
+        .await
+        .unwrap();
+    let right_after = repositories::collection::list_collections_for(&pool, &right)
+        .await
+        .unwrap();
+    assert!(left_after.as_array().unwrap().is_empty());
+    assert_eq!(right_after[0]["name"], "乙");
+}
+
+/// 升级前没有 owner 的合集，启动后不会出现在新页面的列表里。
+#[tokio::test]
+async fn legacy_collections_are_hidden_from_a_new_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    let options =
+        SqliteConnectOptions::from_str(&format!("sqlite:{}?mode=rwc", path.display())).unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE collections (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            summary TEXT DEFAULT '',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO collections(id, name, created_at, updated_at) VALUES('c1', '旧课', 1, 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    repositories::init(&pool).await.unwrap();
+    let page = "c".repeat(64);
+    let visible = repositories::collection::list_collections_for(&pool, &page)
+        .await
+        .unwrap();
+    assert!(visible.as_array().unwrap().is_empty());
+    let parked = repositories::collection::list_collections(&pool)
+        .await
+        .unwrap();
+    assert_eq!(parked.as_array().unwrap().len(), 1);
+    assert_eq!(parked[0]["name"], "旧课");
 }

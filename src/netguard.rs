@@ -1,11 +1,14 @@
 //! 出站地址检查。
 //! 用户提交的链接和模型地址不能把本机请求带到回环、内网或链路本地。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::Url;
 
+use crate::config::Settings;
 use crate::error::{AppError, AppResult};
 use crate::urlnorm::{host_is, host_of};
 
@@ -62,10 +65,77 @@ pub fn redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+/// 连接层 DNS 解析器：解析结果里只要出现本机/内网地址就拒绝连接，
+/// 避免「校验时解析到公网、建连时重新解析到内网」的 DNS Rebinding。
+pub struct SafeResolver {
+    allow_hosts: Arc<Vec<String>>,
+}
+
+impl SafeResolver {
+    /// 只放行公网地址。
+    pub fn public_only() -> Self {
+        Self {
+            allow_hosts: Arc::new(Vec::new()),
+        }
+    }
+
+    /// 允许服务端 `.env` 中配置的模型主机（可能是本机 Ollama），其余仍只放行公网。
+    pub fn new(settings: &Settings) -> Self {
+        let mut allow_hosts = Vec::new();
+        if let Ok(url) = Url::parse(&settings.openai_base_url) {
+            if let Some(host) = url.host_str() {
+                let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+                if !host.is_empty() {
+                    allow_hosts.push(host);
+                }
+            }
+        }
+        Self {
+            allow_hosts: Arc::new(allow_hosts),
+        }
+    }
+
+    fn host_allowed(&self, host: &str) -> bool {
+        self.allow_hosts.iter().any(|item| item == host)
+    }
+}
+
+impl Resolve for SafeResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        type BoxError = Box<dyn std::error::Error + Send + Sync>;
+        let host = name.as_str().to_ascii_lowercase();
+        let allowed = self.host_allowed(&host);
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as BoxError)?
+                .collect();
+            if !addresses_allowed(&addrs, allowed) {
+                let err = std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "地址不能指向本机或内网",
+                );
+                return Err(Box::new(err) as BoxError);
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+fn addresses_allowed(addrs: &[SocketAddr], allowed: bool) -> bool {
+    !addrs.is_empty() && (allowed || addrs.iter().all(|addr| !blocked_ip(addr.ip())))
+}
+
+/// 共享客户端使用的安全解析器。
+pub fn safe_resolver(settings: &Settings) -> Arc<SafeResolver> {
+    Arc::new(SafeResolver::new(settings))
+}
+
 /// 短链只沿着指定站点跳，遇到内网地址或别的域名就停。
 pub async fn follow_platform(start: &str, roots: &[&str], user_agent: &str) -> AppResult<String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SafeResolver::public_only()))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|err| AppError::Internal(err.to_string()))?;
@@ -200,6 +270,23 @@ pub fn blocked_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// 目标是不是本机/内网地址。
+/// 用来区分「本地模型」和「云端模型」：前者一次只能算一个，并发要给得更紧。
+pub fn targets_local_host(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => blocked_v4(ip),
+        Some(url::Host::Ipv6(ip)) => blocked_v6(ip),
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
+        }
+        None => false,
+    }
+}
+
 fn blocked_v4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     a == 0
@@ -231,8 +318,19 @@ fn blocked_v6(ip: Ipv6Addr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{blocked_ip, ensure_public_http_blocking, ensure_video_page};
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use super::{addresses_allowed, blocked_ip, ensure_public_http_blocking, ensure_video_page};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn resolver_rejects_any_private_address() {
+        let public: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let private: SocketAddr = "10.0.0.5:443".parse().unwrap();
+        assert!(addresses_allowed(&[public], false));
+        assert!(!addresses_allowed(&[public, private], false));
+        assert!(!addresses_allowed(&[], false));
+        // 服务端显式配置的本机模型主机才放行内网地址
+        assert!(addresses_allowed(&[private], true));
+    }
 
     #[test]
     fn private_and_loopback_addresses_are_blocked() {
@@ -255,6 +353,26 @@ mod tests {
         assert!(blocked_ip("::ffff:127.0.0.1".parse().unwrap()));
         assert!(blocked_ip("fd00::1".parse().unwrap()));
         assert!(!blocked_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    }
+
+    #[test]
+    fn local_model_endpoints_are_recognized() {
+        for raw in [
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "http://localhost:11434/v1/chat/completions",
+            "http://10.126.126.3:8000/v1/chat/completions",
+            "http://192.168.1.5:1234/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(super::targets_local_host(raw), "{raw}");
+        }
+        for raw in [
+            "https://api.openai.com/v1/chat/completions",
+            "https://text.pollinations.ai/openai",
+            "https://8.8.8.8/v1",
+        ] {
+            assert!(!super::targets_local_host(raw), "{raw}");
+        }
     }
 
     #[tokio::test]

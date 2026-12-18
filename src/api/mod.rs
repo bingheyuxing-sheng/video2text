@@ -6,17 +6,57 @@ pub mod batch;
 pub mod collections;
 pub mod health;
 pub mod media;
+pub mod ratelimit;
 pub mod space;
 pub mod videos;
 
 use std::sync::Arc;
 
-use axum::middleware::{from_fn, from_fn_with_state};
+use axum::extract::Request;
+use axum::http::{header, HeaderValue};
+use axum::middleware::{from_fn, from_fn_with_state, Next};
+use axum::response::Response;
 use axum::routing::{delete, get, get_service, post};
 use axum::Router;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::state::AppState;
+
+/// 页面只用同源脚本和接口；封面图、B 站播放器 iframe 需要外域。
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
+script-src 'self'; \
+style-src 'self' 'unsafe-inline'; \
+img-src 'self' data: blob: https: http:; \
+media-src 'self' blob: https: http:; \
+connect-src 'self'; \
+frame-src https://player.bilibili.com https://www.douyin.com; \
+font-src 'self' data:; \
+object-src 'none'; \
+base-uri 'self'; \
+frame-ancestors 'self'; \
+form-action 'self'";
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    response
+}
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -44,6 +84,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/videos/file", post(media::download_file))
         .route("/api/v1/videos/play/:id", get(media::play))
         .route("/api/v1/videos/screenshots", post(media::capture))
+        .route("/api/v1/space", delete(collections::drop_space))
         .route(
             "/api/v1/collections",
             get(collections::list).post(collections::create),
@@ -56,10 +97,9 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/collections/:id",
             get(collections::get_one).delete(collections::delete),
         )
-        .route("/api/v1/collections/:id/items", post(collections::add_item))
         .route(
             "/api/v1/collections/:id/items",
-            delete(collections::remove_item),
+            post(collections::add_item).delete(collections::remove_item),
         )
         .route(
             "/api/v1/collections/:id/summarize",
@@ -69,7 +109,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .nest_service("/static", ServeDir::new("static"))
         .route("/manage", get_service(ServeFile::new("static/manage.html")))
         .route("/", get_service(ServeFile::new("static/index.html")))
+        .layer(from_fn_with_state(state.clone(), ratelimit::limit))
         .layer(from_fn_with_state(state.clone(), auth::guard))
         .layer(from_fn(space::attach))
+        .layer(from_fn(security_headers))
         .with_state(state)
 }

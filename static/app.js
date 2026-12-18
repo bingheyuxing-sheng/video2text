@@ -1,14 +1,36 @@
 /* 内容工作台：总结、翻译、高光、字幕、画面、对话、章节、合集。 */
 
+import {
+  h, icon, fmt, srtStamp, fmtDate, safeName, loadJson, readError, parseSseBlock,
+} from "./js/core.js?v=2";
+
 const AI_KEY = "video2text.ai.config";
-const HIST_KEY = "video2text.history";
-const CACHE_KEY = "video2text.ignoreCache";
+
+// 模型配置留在浏览器里。其它本地记录刷新后不要再出现。
+for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+  const key = localStorage.key(i);
+  if (key && key.startsWith("video2text.") && key !== AI_KEY) localStorage.removeItem(key);
+}
+sessionStorage.clear();
+
+function newSpaceId() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+const spaceId = newSpaceId();
+let historyItems = [];
+let panes = { side: false, doc: false };
+const summaryEdits = {};
+const lineEdits = {};
+const chats = {};
+const collectionChats = {};
 
 const state = {
   view: "home",
   token: 0,
   url: "",
-  ignoreCache: localStorage.getItem(CACHE_KEY) === "1",
+  ignoreCache: false,
   content: null,
   sentences: [],
   summary: "",
@@ -50,77 +72,6 @@ const state = {
 const jobs = {};
 const $ = (id) => document.getElementById(id);
 
-function h(tag, props, ...kids) {
-  const node = document.createElement(tag);
-  if (props) {
-    for (const [key, value] of Object.entries(props)) {
-      if (value == null || value === false) continue;
-      if (key === "class") node.className = value;
-      else if (key === "text") node.textContent = value;
-      else node.setAttribute(key, value === true ? "" : String(value));
-    }
-  }
-  for (const kid of kids.flat()) {
-    if (kid == null || kid === false) continue;
-    node.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
-  }
-  return node;
-}
-
-const ICONS = {
-  rename: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
-  pin: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2.8 14.9 8.7 21.3 9.6 16.6 14.1 17.8 20.4 12 17.4 6.2 20.4 7.4 14.1 2.7 9.6 9.1 8.7 12 2.8"/></svg>',
-  select: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M9 6h12M9 12h12M9 18h12"/><circle cx="4.5" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="4.5" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="4.5" cy="18" r="1.15" fill="currentColor" stroke="none"/></svg>',
-  trash: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V4.8h6V7"/><path d="M7.2 7l.8 13h8l.8-13"/><path d="M10 11v6M14 11v6"/></svg>',
-};
-
-function icon(name) {
-  const span = h("span", { class: "mi", "aria-hidden": "true" });
-  span.innerHTML = ICONS[name] || "";
-  return span;
-}
-
-function fmt(sec) {
-  sec = Math.max(0, Math.floor(Number(sec) || 0));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  const p = (n) => String(n).padStart(2, "0");
-  return h ? `${h}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
-}
-
-function srtStamp(sec) {
-  const whole = Math.max(0, Number(sec) || 0);
-  const ms = Math.round((whole % 1) * 1000);
-  const base = Math.floor(whole);
-  const h = Math.floor(base / 3600);
-  const m = Math.floor((base % 3600) / 60);
-  const s = base % 60;
-  const p = (n, w = 2) => String(n).padStart(w, "0");
-  return `${p(h)}:${p(m)}:${p(s)},${p(ms, 3)}`;
-}
-
-function fmtDate(value) {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  const p = (n) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}`;
-}
-
-function safeName(name) {
-  return (name || "视频").replace(/[\\/:*?"<>|]/g, " ").trim().slice(0, 48) || "视频";
-}
-
-function loadJson(key, fallback) {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
 function aiPayload() {
   const cfg = loadJson(AI_KEY, {});
   const ai = {};
@@ -159,19 +110,11 @@ function abortAll() {
   for (const ctrl of Object.values(jobs)) ctrl.abort();
 }
 
-async function readError(res) {
-  try {
-    const data = await res.json();
-    if (data && data.error) return data.error;
-  } catch { /* 非 JSON 错误体 */ }
-  return `请求失败 HTTP ${res.status}`;
-}
-
 async function api(path, options = {}) {
   const res = await fetch(path, {
     ...options,
     credentials: "same-origin",
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    headers: { "Content-Type": "application/json", "X-Space": spaceId, ...(options.headers || {}) },
   });
   if (!res.ok) throw new Error(await readError(res));
   if (res.status === 204) return null;
@@ -179,27 +122,11 @@ async function api(path, options = {}) {
   return text ? JSON.parse(text) : null;
 }
 
-function parseSseBlock(block) {
-  let event = "message";
-  const data = [];
-  for (const line of block.split(/\r?\n/)) {
-    if (!line || line.startsWith(":")) continue;
-    if (line.startsWith("event:")) event = line.slice(6).trim();
-    else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
-  }
-  if (!data.length) return null;
-  try {
-    return { event, data: JSON.parse(data.join("\n")) };
-  } catch {
-    return null;
-  }
-}
-
 async function sse(path, body, onEvent, signal) {
   const res = await fetch(path, {
     method: "POST",
     credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Space": spaceId },
     body: JSON.stringify(body),
     signal,
   });
@@ -280,25 +207,16 @@ function displaySummary() {
   return state.summaryEdit != null ? state.summaryEdit : state.summary;
 }
 
-function editStorageKey(url) {
-  return `video2text.summaryEdit.${url}`;
-}
-
-function lineEditKey(url) {
-  return `video2text.lineEdits.${url}`;
-}
-
 function applyLineEdits() {
-  const edits = loadJson(lineEditKey(state.url), {});
+  const edits = lineEdits[state.url] || {};
   state.sentences.forEach((line, index) => {
     if (typeof edits[index] === "string") line.text = edits[index];
   });
 }
 
 function saveLineEdit(index, text) {
-  const edits = loadJson(lineEditKey(state.url), {});
-  edits[index] = text;
-  localStorage.setItem(lineEditKey(state.url), JSON.stringify(edits));
+  if (!lineEdits[state.url]) lineEdits[state.url] = {};
+  lineEdits[state.url][index] = text;
   if (state.sentences[index]) state.sentences[index].text = text;
 }
 
@@ -309,22 +227,26 @@ function trimHistory(list) {
 }
 
 function loadHistory() {
-  return trimHistory(loadJson(HIST_KEY, []));
+  return trimHistory(historyItems);
 }
 
 function saveHistory(list) {
-  localStorage.setItem(HIST_KEY, JSON.stringify(trimHistory(list)));
+  historyItems = trimHistory(list);
   paintSide();
 }
 
 function patchHistory(url, patch) {
-  saveHistory(loadJson(HIST_KEY, []).map((item) => (item.url === url ? { ...item, ...patch } : item)));
+  saveHistory(historyItems.map((item) => (item.url === url ? { ...item, ...patch } : item)));
+}
+
+function dropHistory(url) {
+  saveHistory(historyItems.filter((item) => item.url !== url));
 }
 
 function remember(content) {
   if (!content?.url) return;
-  const prev = loadJson(HIST_KEY, []).find((item) => item.url === content.url);
-  const list = loadJson(HIST_KEY, []).filter((item) => item.url !== content.url);
+  const prev = historyItems.find((item) => item.url === content.url);
+  const list = historyItems.filter((item) => item.url !== content.url);
   list.unshift({
     url: content.url,
     title: prev?.renamed ? (prev.title || content.title || content.url) : (content.title || content.url),
@@ -343,7 +265,7 @@ function commitRename(url, raw) {
   if (paintingSide || state.renaming !== url) return;
   state.renaming = "";
   const name = String(raw || "").trim();
-  const item = loadJson(HIST_KEY, []).find((row) => row.url === url);
+  const item = historyItems.find((row) => row.url === url);
   if (!name || !item || item.title === name) {
     paintSide();
     return;
@@ -584,15 +506,12 @@ function resetVideo() {
 }
 
 let paintingSide = false;
-const PANE_KEY = "video2text.panes";
-
 function loadPanes() {
-  const saved = loadJson(PANE_KEY, {});
-  return { side: !!saved.side, doc: !!saved.doc };
+  return panes;
 }
 
-function savePanes(panes) {
-  localStorage.setItem(PANE_KEY, JSON.stringify(panes));
+function savePanes(next) {
+  panes = { side: !!next.side, doc: !!next.doc };
 }
 
 function paneToggle(kind, collapsed) {
@@ -642,14 +561,30 @@ function paintSide() {
         h("button", { class: "primary", type: "submit", text: "创建" })),
     );
   }
-  if (!state.collections.length) scroll.append(h("div", { class: "side-item" }, h("span", { text: "还没有合集" })));
+  if (!state.collections.length) scroll.append(h("div", { class: "side-item" }, h("span", { text: "这一页还没有合集" })));
   for (const item of state.collections) {
-    scroll.append(h("button", {
-      class: `side-item${state.collection?.id === item.id ? " on" : ""}`,
-      type: "button",
-      "data-act": "open-collection",
-      "data-id": item.id,
-    }, h("b", { text: item.name }), h("span", { text: `${item.itemCount || 0} 个视频` })));
+    const active = state.collection?.id === item.id;
+    const row = h("div", { class: `side-row${active ? " on" : ""}` });
+    row.append(
+      h("button", {
+        class: "side-item",
+        type: "button",
+        "data-act": "open-collection",
+        "data-id": item.id,
+      }, h("b", { text: item.name }), h("span", { text: `${item.itemCount || 0} 个视频` })),
+      h("button", {
+        type: "button",
+        class: "side-more",
+        "data-act": "collection-menu",
+        "data-pop": `col:${item.id}`,
+        "data-id": item.id,
+        "data-name": item.name || "",
+        title: "更多",
+        "aria-label": "更多",
+        text: "…",
+      }),
+    );
+    scroll.append(row);
   }
   scroll.append(h("div", { class: "side-label" }, "最近"));
   if (state.selecting) {
@@ -667,7 +602,7 @@ function paintSide() {
       }),
       h("button", { class: "text-btn", type: "button", "data-act": "history-select-done", text: "完成" })));
   }
-  if (!history.length) scroll.append(h("div", { class: "side-item" }, h("span", { text: "打开过的视频会记在这里" })));
+  if (!history.length) scroll.append(h("div", { class: "side-item" }, h("span", { text: "这一页打开过的视频" })));
   for (const item of history) {
     const active = state.url === item.url && state.view === "video";
     const row = h("div", { class: `side-row${active ? " on" : ""}` });
@@ -779,7 +714,6 @@ function paintHome() {
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     state.ignoreCache = $("ignore-cache").checked;
-    localStorage.setItem(CACHE_KEY, state.ignoreCache ? "1" : "0");
     submitComposer($("url-input").value);
   });
   input?.addEventListener("keydown", (event) => {
@@ -1352,8 +1286,8 @@ async function openUrl(raw, options = {}) {
   state.url = url;
   state.view = "video";
   state.collection = null;
-  state.summaryEdit = localStorage.getItem(editStorageKey(url));
-  state.messages = loadJsonSession(`video2text.chat.${url}`);
+  state.summaryEdit = Object.prototype.hasOwnProperty.call(summaryEdits, url) ? summaryEdits[url] : null;
+  state.messages = chats[url] ? chats[url].slice() : [];
   if (options.push !== false) setUrlParam(url);
   enterVideo();
   loadSeries(url, token);
@@ -1442,14 +1376,6 @@ async function runSummary(refresh, token = state.token) {
   }
 }
 
-function loadJsonSession(key) {
-  try {
-    return JSON.parse(sessionStorage.getItem(key) || "[]");
-  } catch {
-    return [];
-  }
-}
-
 function chatHistory(list) {
   const copy = list.slice();
   const last = copy[copy.length - 1];
@@ -1458,7 +1384,7 @@ function chatHistory(list) {
 }
 
 function saveChat() {
-  sessionStorage.setItem(`video2text.chat.${state.url}`, JSON.stringify(state.messages.filter((item) => item.content)));
+  chats[state.url] = state.messages.filter((item) => item.content);
 }
 
 async function sendChat(raw) {
@@ -1507,8 +1433,10 @@ async function ensureTranslate(refresh) {
       if (token !== state.token || state.lang !== lang) return;
       if (event === "progress") state.progress = `翻译 ${data.done || 0}/${data.total || state.sentences.length}`;
       if (event === "translated" && Array.isArray(data.lines)) {
+        const offset = Number(data.start) || 0;
         data.lines.forEach((line, index) => {
-          if (state.sentences[index] && line.translation) state.sentences[index].translation = line.translation;
+          const slot = state.sentences[offset + index];
+          if (slot && line.translation) slot.translation = line.translation;
         });
       }
       if (state.tab === "translate" || (state.tab === "script" && state.onlyTrans)) paintDoc();
@@ -1862,8 +1790,8 @@ function openSettings() {
   const form = h("form", { class: "dialog narrow", id: "settings-form" });
   form.append(
     h("div", { class: "dialog-head" }, h("h3", { text: "模型设置" }), h("button", { class: "icon-btn", type: "button", "data-act": "close-modal", text: "×" })),
-    h("p", { class: "muted", text: "留空则使用服务器默认模型。这里只能填公网 https；本机模型写在服务器的 OPENAI_BASE_URL。配置只保存在这台浏览器。" }),
-    field("接口地址", "baseUrl", cfg.baseUrl || "", state.health?.baseUrl || "https://…"),
+    h("p", { class: "muted", text: "留空则使用服务器默认模型。这里只能填公网 https；本机模型写在服务器的 OPENAI_BASE_URL。模型配置会留下来，合集和文稿刷新后清空。" }),
+    field("接口地址", "baseUrl", cfg.baseUrl || "", "https://api.openai.com/v1"),
     field("API Key", "apiKey", cfg.apiKey || "", "sk-…", "password"),
     field("模型名", "model", cfg.model || "", state.health?.model || "model"),
     h("label", { class: "checks" }, h("input", { type: "checkbox", name: "ignore", checked: state.ignoreCache ? "checked" : null }), "提取时忽略缓存"),
@@ -1884,7 +1812,6 @@ function openSettings() {
     if (!next.baseUrl && !next.apiKey && !next.model) localStorage.removeItem(AI_KEY);
     else localStorage.setItem(AI_KEY, JSON.stringify(next));
     state.ignoreCache = data.get("ignore") === "on";
-    localStorage.setItem(CACHE_KEY, state.ignoreCache ? "1" : "0");
     closeModal();
     paintSide();
     toast("设置已保存");
@@ -1979,7 +1906,7 @@ async function openCollection(id) {
     toast(error.message);
     return;
   }
-  state.collectionMessages = loadJsonSession(`video2text.collectionChat.${id}`);
+  state.collectionMessages = collectionChats[id] ? collectionChats[id].slice() : [];
   if (state.collectionListOpen == null) state.collectionListOpen = true;
   paintSide();
   paintCollection();
@@ -2001,6 +1928,7 @@ function paintCollection() {
     h("div", { class: "dialog-head" },
       h("h2", { text: item.name || "合集" }),
       h("div", { class: "tool-group" },
+        h("button", { class: "tool danger", type: "button", "data-act": "delete-collection", text: "删除合集" }),
         h("button", { class: "primary", type: "button", "data-act": "sum-collection", text: "生成合集总览" }))),
     h("p", { class: "muted", id: "col-progress" }),
   );
@@ -2015,6 +1943,7 @@ function paintCollection() {
         "data-url": video.url,
         style: "text-align:left;border:0;background:transparent;padding:0",
       }, h("b", { text: video.title || video.url }), h("div", { class: "muted", text: `${video.author || ""} · ${video.status || "pending"}` })),
+      h("button", { type: "button", class: "text-btn", "data-act": "remove-collection-item", "data-url": video.url, text: "移出" }),
     );
     list.append(row);
   }
@@ -2076,7 +2005,7 @@ async function sendCollectionChat(raw) {
       state.collectionMessages[state.collectionMessages.length - 1].content += data.text || "";
       paintCollectionChat();
     }, job("collection-chat"));
-    sessionStorage.setItem(`video2text.collectionChat.${state.collection.id}`, JSON.stringify(state.collectionMessages));
+    collectionChats[state.collection.id] = state.collectionMessages.slice();
   } catch (error) {
     if (error.name === "AbortError") return;
     state.collectionMessages[state.collectionMessages.length - 1].content = error.message;
@@ -2163,6 +2092,43 @@ function openAddMenu(anchor) {
   togglePop(anchor, menu);
 }
 
+async function deleteCollection(id, name) {
+  if (!id) return;
+  if (!confirm(`删除合集「${name || "未命名"}」？刷新后本来也不会留下。`)) return;
+  await api(`/api/v1/collections/${encodeURIComponent(id)}`, { method: "DELETE" });
+  delete collectionChats[id];
+  if (state.collection?.id === id) actions.home();
+  await refreshCollections();
+  toast("已删除合集");
+}
+
+async function removeCollectionItem(url) {
+  if (!state.collection || !url) return;
+  const data = await api(`/api/v1/collections/${encodeURIComponent(state.collection.id)}/items`, {
+    method: "DELETE",
+    body: JSON.stringify({ url }),
+  });
+  state.collection = data;
+  paintCollection();
+  await refreshCollections();
+}
+
+function openCollectionMenu(anchor) {
+  const id = anchor.dataset.id;
+  const name = anchor.dataset.name || "";
+  document.querySelectorAll(".side-row.menu-open").forEach((el) => el.classList.remove("menu-open"));
+  anchor.closest(".side-row")?.classList.add("menu-open");
+  const button = h("button", {
+    type: "button",
+    class: "danger",
+    "data-act": "delete-collection",
+    "data-id": id,
+    "data-name": name,
+  });
+  button.append(icon("trash"), h("span", { text: "删除合集" }));
+  togglePop(anchor, h("div", { class: "item-menu" }, button), true);
+}
+
 function openHistoryMenu(anchor) {
   const url = anchor.dataset.url;
   const item = loadHistory().find((row) => row.url === url);
@@ -2184,6 +2150,7 @@ function openHistoryMenu(anchor) {
     row("history-rename", "重命名", "rename"),
     row("history-pin", item.pinned ? "取消置顶" : "置顶", "pin"),
     row("history-select", "多选", "select"),
+    row("history-forget", "从最近移除", "trash", true),
   );
   togglePop(anchor, menu, true);
 }
@@ -2267,7 +2234,8 @@ async function submitComposer(raw) {
     });
     const urls = data.urls || [];
     const episodes = data.series?.episodes || [];
-    if (episodes.length > 1) {
+    // 不管是不是合集，提交后都先弹出选集面板：单集为一行，合集/多链接为多行。
+    if (episodes.length >= 1) {
       state.series = data.series;
       openSeriesPicker(data.series, urls[0] || "");
       return;
@@ -2286,7 +2254,18 @@ async function submitComposer(raw) {
       return;
     }
     if (urls.length === 1) {
-      openUrl(urls[0], { refresh: state.ignoreCache });
+      openSeriesPicker({
+        title: "",
+        author: "",
+        cover: "",
+        duration: 0,
+        episodes: [{
+          page: 1,
+          title: urls[0].replace(/^https?:\/\//, ""),
+          url: urls[0],
+          duration: 0,
+        }],
+      }, urls[0]);
       return;
     }
     toast("没有识别到视频链接");
@@ -2413,10 +2392,8 @@ function triggerBrowserDownload(url, filename) {
 
 function openSeriesPicker(series, sourceUrl) {
   const episodes = Array.isArray(series?.episodes) ? series.episodes : [];
-  if (episodes.length < 2) {
-    const only = episodes[0]?.url;
-    if (only) openUrl(only, { refresh: state.ignoreCache });
-    else toast("没有可处理的视频");
+  if (episodes.length < 1) {
+    toast("没有可处理的视频");
     return;
   }
   if (series?.bvid) state.series = series;
@@ -2455,18 +2432,20 @@ function openSeriesPicker(series, sourceUrl) {
         h("span", { class: "ep-title", text: ep.title || ep.url }),
         meta),
       h("div", { class: "ep-actions" },
-        h("button", { type: "button", class: "text-btn", "data-act": "series-open", "data-url": ep.url, text: "打开" }),
-        h("button", { type: "button", class: "text-btn", "data-act": "series-save", "data-url": ep.url, text: "保存" })),
+        h("button", { type: "button", class: "text-btn", "data-act": "series-open", "data-url": ep.url, text: "提取" }),
+        h("button", { type: "button", class: "text-btn", "data-act": "series-save", "data-url": ep.url, text: "下载" })),
     );
     list.append(row);
   });
   const total = episodes.reduce((sum, ep) => sum + (Number(ep.duration) || 0), 0);
+  const countText = episodes.length > 1 ? `${episodes.length} 集` : "1 个视频";
+  const hint = `${countText}${total ? ` · ${fmt(total)}` : ""}。勾选要处理的内容，再点右下角「开始」；也可以直接点该行的「提取」或「下载」。`;
   const dialog = h("div", { class: "dialog series-dialog" },
     h("div", { class: "series-head" },
       h("div", { class: "dialog-head" },
-        h("h3", { text: series.title || "选集" }),
+        h("h3", { text: series.title || episodes[0]?.title || "选集" }),
         h("button", { class: "icon-btn", type: "button", "data-act": "close-modal", text: "×" })),
-      h("p", { class: "muted", text: `${episodes.length} 集${total ? ` · ${fmt(total)}` : ""}。勾选要提取的分集，再点右下角「开始」。` }),
+      h("p", { class: "muted", text: hint }),
       h("div", { class: "series-tools" },
         h("button", { type: "button", id: "series-all", "data-act": "series-all", text: "全选" }),
         h("button", { type: "button", id: "series-none", "data-act": "series-none", text: "全不选" }),
@@ -2738,13 +2717,13 @@ const actions = {
   "save-summary"() {
     const text = $("summary-editor")?.value ?? "";
     state.summaryEdit = text;
-    localStorage.setItem(editStorageKey(state.url), text);
+    summaryEdits[state.url] = text;
     state.editing = false;
     paintTools();
     paintDoc();
     paintMeta();
     paintSuggest();
-    toast("总结已保存在本地");
+    toast("已改好，刷新后不保留");
   },
   "cancel-summary"() {
     state.editing = false;
@@ -2753,14 +2732,14 @@ const actions = {
   },
   "reset-summary"() {
     state.summaryEdit = null;
-    localStorage.removeItem(editStorageKey(state.url));
+    delete summaryEdits[state.url];
     paintDoc();
     paintMeta();
     paintSuggest();
   },
   regenerate() {
     state.summaryEdit = null;
-    localStorage.removeItem(editStorageKey(state.url));
+    delete summaryEdits[state.url];
     state.editing = false;
     state.tab = "summary";
     paintTabs();
@@ -2817,6 +2796,14 @@ const actions = {
   "open-collection"(node) { openCollection(node.dataset.id); },
   "open-history"(node) { openUrl(node.dataset.url); },
   "history-menu"(node) { openHistoryMenu(node); },
+  "history-forget"(node) { dropHistory(node.dataset.url); },
+  "collection-menu"(node) { openCollectionMenu(node); },
+  "delete-collection"(node) {
+    const id = node.dataset.id || state.collection?.id;
+    const name = node.dataset.name || state.collection?.name || "";
+    return deleteCollection(id, name);
+  },
+  "remove-collection-item"(node) { return removeCollectionItem(node.dataset.url); },
   "doc-more"(node) { openDocMenu(node); },
   "history-rename"(node) {
     state.selecting = false;
@@ -2824,7 +2811,7 @@ const actions = {
     paintSide();
   },
   "history-pin"(node) {
-    const item = loadJson(HIST_KEY, []).find((row) => row.url === node.dataset.url);
+    const item = historyItems.find((row) => row.url === node.dataset.url);
     if (!item) return;
     const pinned = !item.pinned;
     patchHistory(item.url, { pinned, pinAt: pinned ? Date.now() : 0 });
@@ -2881,7 +2868,7 @@ document.body.addEventListener("click", (event) => {
     return;
   }
   const name = actor.dataset.act;
-  if (name !== "export" && name !== "add-collection" && name !== "history-menu" && name !== "doc-more") closePop();
+  if (!["export", "add-collection", "history-menu", "doc-more", "collection-menu"].includes(name)) closePop();
   const action = actions[name];
   if (!action) return;
   try {
@@ -2944,6 +2931,18 @@ window.addEventListener("popstate", () => {
   if (url) openUrl(url, { push: false });
   else actions.home();
 });
+
+let spaceDropped = false;
+function dropSpace() {
+  if (spaceDropped) return;
+  spaceDropped = true;
+  fetch("/api/v1/space", {
+    method: "DELETE",
+    keepalive: true,
+    headers: { "X-Space": spaceId },
+  }).catch(() => {});
+}
+window.addEventListener("pagehide", dropSpace);
 
 async function boot() {
   paintSide();

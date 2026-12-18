@@ -5,13 +5,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use axum::extract::{ConnectInfo, Extension, Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
+use crate::config::Settings;
 use crate::state::AppState;
 
 const COOKIE: &str = "v2t_session";
@@ -80,9 +81,9 @@ pub fn tokens_match(expected: &str, given: &str) -> bool {
 /// 管理页专用：清空转写缓存和下载文件，以及列出全部空间的合集。
 /// 删除合集本身按浏览器空间校验，不在这里挡。
 pub fn needs_admin(method: &Method, path: &str) -> bool {
-    match method {
-        &Method::POST => path == "/api/v1/videos/forget",
-        &Method::GET => path == "/api/v1/admin/catalog",
+    match *method {
+        Method::POST => path == "/api/v1/videos/forget",
+        Method::GET => path == "/api/v1/admin/catalog",
         _ => false,
     }
 }
@@ -92,14 +93,6 @@ pub fn is_admin(state: &AppState, headers: &HeaderMap) -> bool {
         return true;
     }
     presented(headers).is_some_and(|token| tokens_match(&state.auth_token, &token))
-}
-
-async fn reclaim(state: &AppState, space: &str) {
-    match crate::repositories::collection::claim_legacy(&state.db, space).await {
-        Ok(0) => {}
-        Ok(n) => tracing::info!(n, "旧合集已收回到这台浏览器"),
-        Err(err) => tracing::warn!(%err, "收回旧合集失败"),
-    }
 }
 
 pub async fn guard(
@@ -118,33 +111,69 @@ pub async fn guard(
     if presented(request.headers()).is_some_and(|token| tokens_match(&state.auth_token, &token)) {
         return next.run(request).await;
     }
-    reject(StatusCode::UNAUTHORIZED, "删除需要管理口令")
+    reject(StatusCode::UNAUTHORIZED, "该操作需要管理口令")
 }
 
 pub async fn session_get(
     State(state): State<std::sync::Arc<AppState>>,
-    Extension(space): Extension<crate::api::space::SpaceId>,
     headers: HeaderMap,
 ) -> Response {
     if is_admin(&state, &headers) {
-        reclaim(&state, space.as_str()).await;
         return StatusCode::NO_CONTENT.into_response();
     }
-    reject(StatusCode::UNAUTHORIZED, "删除需要管理口令")
+    reject(StatusCode::UNAUTHORIZED, "该操作需要管理口令")
+}
+
+/// 客户端 IP：直连取连接地址；仅当显式信任反代（TRUST_PROXY=1）时才读 X-Forwarded-For / X-Real-IP。
+pub fn client_ip(settings: &Settings, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
+    if settings.trust_proxy {
+        if let Some(value) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = value.split(',').next().map(str::trim) {
+                if let Ok(ip) = first.parse::<IpAddr>() {
+                    return Some(ip);
+                }
+            }
+        }
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .and_then(|v| v.parse::<IpAddr>().ok())
+        {
+            return Some(ip);
+        }
+    }
+    peer
+}
+
+fn request_secure(settings: &Settings, headers: &HeaderMap) -> bool {
+    settings.trust_proxy
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|proto| {
+                proto
+                    .split(',')
+                    .next()
+                    .map(str::trim)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+            })
 }
 
 pub async fn session_post(
     State(state): State<std::sync::Arc<AppState>>,
-    Extension(space): Extension<crate::api::space::SpaceId>,
     request: Request,
 ) -> Response {
     if state.auth_token.is_empty() {
         return StatusCode::NO_CONTENT.into_response();
     }
-    let ip = request
+    let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0.ip());
+    let headers = request.headers().clone();
+    let ip = client_ip(&state.settings, &headers, peer);
+    let secure = request_secure(&state.settings, &headers);
     if rate_limited(&state.login_attempts, ip) {
         return reject(StatusCode::TOO_MANY_REQUESTS, "试得太多，请稍后再来");
     }
@@ -162,9 +191,8 @@ pub async fn session_post(
         return reject(StatusCode::UNAUTHORIZED, "管理口令不对");
     }
     clear_failures(&state.login_attempts, ip);
-    reclaim(&state, space.as_str()).await;
     let mut response = StatusCode::NO_CONTENT.into_response();
-    if let Ok(value) = HeaderValue::from_str(&session_cookie(&state.auth_token)) {
+    if let Ok(value) = HeaderValue::from_str(&session_cookie(&state.auth_token, secure)) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
     response
@@ -190,22 +218,29 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
 fn cookie_token(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in raw.split(';') {
-        let (name, value) = part.trim().split_once('=')?;
+        let Some((name, value)) = part.trim().split_once('=') else {
+            continue;
+        };
         if name.trim() != COOKIE {
             continue;
         }
-        let decoded = percent_encoding::percent_decode_str(value.trim())
-            .decode_utf8()
-            .ok()?;
+        let Ok(decoded) = percent_encoding::percent_decode_str(value.trim()).decode_utf8() else {
+            continue;
+        };
         return Some(decoded.to_string());
     }
     None
 }
 
-fn session_cookie(token: &str) -> String {
+fn session_cookie(token: &str, secure: bool) -> String {
     let value: String =
         percent_encoding::utf8_percent_encode(token, percent_encoding::NON_ALPHANUMERIC).collect();
-    format!("{COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000")
+    let secure_flag = if secure { "; Secure" } else { "" };
+    format!("{COOKIE}={value}; HttpOnly; SameSite=Strict{secure_flag}; Path=/; Max-Age=2592000")
+}
+
+fn prune(gate: &mut std::collections::HashMap<IpAddr, (u32, Instant)>) {
+    gate.retain(|_, (_, start)| start.elapsed() <= WINDOW);
 }
 
 fn rate_limited(
@@ -214,6 +249,7 @@ fn rate_limited(
 ) -> bool {
     let ip = ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     let mut map = gate.lock().unwrap_or_else(|err| err.into_inner());
+    prune(&mut map);
     let Some((count, start)) = map.get(&ip).copied() else {
         return false;
     };
@@ -230,6 +266,7 @@ fn note_failure(
 ) {
     let ip = ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     let mut map = gate.lock().unwrap_or_else(|err| err.into_inner());
+    prune(&mut map);
     let entry = map.entry(ip).or_insert((0, Instant::now()));
     if entry.1.elapsed() > WINDOW {
         *entry = (1, Instant::now());
@@ -323,5 +360,57 @@ mod tests {
         assert!(!tokens_match("abc123", "abc124"));
         assert!(!tokens_match("abc123", "abc1234"));
         assert!(!tokens_match("", "abc"));
+    }
+
+    #[test]
+    fn cookie_token_skips_malformed_segments() {
+        use super::cookie_token;
+        use axum::http::{HeaderMap, HeaderValue};
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_static("plain; other=a=b; v2t_session=tok%2Fen; tail"),
+        );
+        assert_eq!(cookie_token(&headers).as_deref(), Some("tok/en"));
+
+        let mut empty = HeaderMap::new();
+        empty.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_static("a=1; b=2"),
+        );
+        assert!(cookie_token(&empty).is_none());
+    }
+
+    #[test]
+    fn forwarded_headers_are_only_trusted_when_configured() {
+        use super::client_ip;
+        use crate::config::Settings;
+        use axum::http::{HeaderMap, HeaderValue};
+        use std::net::IpAddr;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.7, 10.0.0.1"),
+        );
+        let peer: IpAddr = "10.0.0.1".parse().unwrap();
+        let mut settings = Settings {
+            trust_proxy: false,
+            ..Settings::default()
+        };
+        assert_eq!(client_ip(&settings, &headers, Some(peer)), Some(peer));
+        settings.trust_proxy = true;
+        assert_eq!(
+            client_ip(&settings, &headers, Some(peer)),
+            Some("203.0.113.7".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn secure_cookie_flag_follows_forwarded_proto() {
+        use super::session_cookie;
+        assert!(!session_cookie("abc", false).contains("Secure"));
+        assert!(session_cookie("abc", true).contains("; Secure"));
     }
 }

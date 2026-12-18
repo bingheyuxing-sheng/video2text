@@ -5,7 +5,6 @@ use std::sync::Arc;
 use axum::body::{Body, Bytes};
 use axum::extract::{Form, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Json;
 use futures_util::StreamExt;
@@ -27,23 +26,6 @@ fn public_download(mut value: Value) -> Value {
         obj.remove("path");
     }
     value
-}
-
-fn elapsed(t0: std::time::Instant) -> f64 {
-    format!("{:.1}", t0.elapsed().as_secs_f64())
-        .parse()
-        .unwrap_or_default()
-}
-
-fn sse_response(
-    stream: impl futures_util::Stream<Item = axum::response::sse::Event> + Send + 'static,
-) -> Response {
-    (
-        crate::sse::headers(),
-        Sse::new(stream.map(|ev| -> Result<_, std::convert::Infallible> { Ok(ev) }))
-            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))),
-    )
-        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -89,7 +71,7 @@ pub async fn download_file(
     let url = canonical_url(&state, &url).await;
     let lock = state.lock_for(&format!("{url}|download|{kind}")).clone();
     let _guard = lock.lock().await;
-    let result = downloader::prepare(&state.http, &url, kind, false, None).await?;
+    let result = downloader::prepare(&state, &url, kind, false, None).await?;
     let public = result.get("url").and_then(Value::as_str).unwrap_or("");
     let filename = result
         .get("filename")
@@ -157,16 +139,18 @@ pub async fn download(
         let t0 = std::time::Instant::now();
         let url = canonical_url(&state, &url).await;
         let lock = state.lock_for(&format!("{url}|download|{kind}")).clone();
-        let _guard = lock.lock().await;
         yield sse::stage("prepare", "正在解析视频流…");
 
         let (tx, mut rx) = mpsc::unbounded_channel::<(String, i64, String)>();
-        let http = state.http.clone();
+        let state_task = state.clone();
         let url_c = url.clone();
         let kind_c = kind.to_string();
-        let mut handle = tokio::spawn(async move {
-            downloader::prepare(&http, &url_c, &kind_c, refresh, Some(&tx)).await
-        });
+        // 锁跟着任务走：客户端断开时任务中止、锁同时释放，
+        // 不会出现「锁放了但后台还在写同一个文件」的窗口。
+        let mut task = crate::util::AbortOnDrop(tokio::spawn(async move {
+            let _guard = lock.lock().await;
+            downloader::prepare(&state_task, &url_c, &kind_c, refresh, Some(&tx)).await
+        }));
         let mut last: Option<(String, i64)> = None;
         let mut result: AppResult<Value> = Err(AppError::Internal("任务未完成".into()));
         loop {
@@ -178,7 +162,7 @@ pub async fn download(
                         yield sse::event("progress", json!({ "stage": stage, "pct": pct, "message": message }));
                     }
                 }
-                r = &mut handle => {
+                r = &mut task.0 => {
                     match r {
                         Ok(Ok(v)) => result = Ok(v),
                         Ok(Err(e)) => result = Err(e),
@@ -199,14 +183,14 @@ pub async fn download(
         match result {
             Ok(v) => {
                 yield sse::event("result", public_download(v));
-                yield sse::event("done", json!({ "elapsed": elapsed(t0) }));
+                yield sse::event("done", json!({ "elapsed": sse::elapsed_since(t0) }));
             }
             Err(exc) => {
                 yield sse::error(format!("下载失败：{}", exc.user_message()));
             }
         }
     };
-    Ok(sse_response(stream))
+    Ok(sse::response(stream))
 }
 
 /// POST /api/v1/videos/screenshots —— 章节截图 SSE。
@@ -237,18 +221,18 @@ pub async fn capture(
             "正在抓取视频画面…"
         };
         yield sse::stage("shots", preparing);
-        match screenshots::capture(&state.http, &url, &timestamps, refresh, |_, _| {}).await {
+        match screenshots::capture(&state, &url, &timestamps, refresh, |_, _| {}).await {
             Ok(results) => {
                 let count = results.len();
                 yield sse::event("result", json!({ "screenshots": results }));
-                yield sse::event("done", json!({ "cached": false, "count": count, "elapsed": elapsed(t0) }));
+                yield sse::event("done", json!({ "cached": false, "count": count, "elapsed": sse::elapsed_since(t0) }));
             }
             Err(exc) => {
                 yield sse::error(format!("截图失败：{}", exc.user_message()));
             }
         }
     };
-    Ok(sse_response(stream))
+    Ok(sse::response(stream))
 }
 
 fn valid_aweme(id: &str) -> bool {
@@ -315,7 +299,7 @@ async fn stored_play_url(state: &AppState, page: &str) -> String {
 }
 
 async fn refresh_play_url(state: &AppState, page: &str) -> AppResult<String> {
-    let probed = crate::integrations::douyin_cdp::probe(page).await?;
+    let probed = crate::integrations::douyin_cdp::probe(&state.settings, page).await?;
     let play = probed
         .get("playUrl")
         .and_then(Value::as_str)

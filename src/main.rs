@@ -26,15 +26,27 @@ async fn main() {
         .await
         .expect("无法初始化数据库表");
 
+    // 启动时先清一次过期缓存并回收磁盘，随后按间隔周期执行。
+    let _ = video2text::services::disk_governor::prune_cache_once(&state.db, &state.settings).await;
+    let _ = video2text::services::disk_governor::reclaim_on_startup(&state.settings).await;
+    video2text::services::disk_governor::spawn_scheduler(state.settings.clone(), state.db.clone());
+
     if state.auth_token.is_empty() {
-        tracing::info!("仅本机监听，删除不需要管理口令");
+        tracing::info!("仅本机监听。合集刷新后清空；清空缓存不需要管理口令");
     } else if std::env::var("APP_TOKEN")
         .ok()
         .is_some_and(|value| !value.trim().is_empty())
     {
-        tracing::info!("删除和清空需要管理口令（来自 APP_TOKEN）");
+        tracing::info!("合集只在当前页面有效。清空缓存需要管理口令（来自 APP_TOKEN）");
     } else {
-        tracing::info!("删除和清空需要管理口令，见 data/app.token");
+        tracing::info!("合集只在当前页面有效。清空缓存需要管理口令，见 data/app.token");
+    }
+    if !api::auth::is_loopback_host(&state.settings.host) {
+        tracing::warn!(
+            "监听在非本机地址：本服务按单用户自托管设计，static/downloads、static/shots 下的文件可被直接访问，\
+             转写与总结缓存为所有访客共享。公网部署请在反向代理层加访问控制；\
+             反代后请设置 TRUST_PROXY=1 以获取真实客户端 IP。"
+        );
     }
     let app = api::router(state.clone());
     let addr = format!("{}:{}", state.settings.host, state.settings.port);

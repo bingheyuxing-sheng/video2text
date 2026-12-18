@@ -1,27 +1,4 @@
-function h(tag, props, ...kids) {
-  const node = document.createElement(tag);
-  if (props) {
-    for (const [key, value] of Object.entries(props)) {
-      if (value == null || value === false) continue;
-      if (key === "class") node.className = value;
-      else if (key === "text") node.textContent = value;
-      else node.setAttribute(key, value === true ? "" : String(value));
-    }
-  }
-  for (const kid of kids.flat()) {
-    if (kid == null || kid === false) continue;
-    node.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
-  }
-  return node;
-}
-
-async function readError(res) {
-  try {
-    const data = await res.json();
-    if (data && data.error) return data.error;
-  } catch { /* 非 JSON */ }
-  return `请求失败 HTTP ${res.status}`;
-}
+import { h, readError } from "./js/core.js";
 
 async function api(path, options = {}) {
   const res = await fetch(path, {
@@ -118,7 +95,10 @@ async function paintDesk() {
       if (!confirm(`删除合集「${collection.name || "未命名"}」？其中不再被其它合集使用的视频，缓存和下载文件也会一起删除。`)) return;
       remove.disabled = true;
       try {
-        await api(`/api/v1/collections/${encodeURIComponent(collection.id)}`, { method: "DELETE" });
+        await api(`/api/v1/collections/${encodeURIComponent(collection.id)}`, {
+          method: "DELETE",
+          headers: { "X-Purge": "1" },
+        });
         await paintDesk();
       } catch (error) {
         remove.disabled = false;

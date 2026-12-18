@@ -149,8 +149,8 @@ pub async fn owner_of(pool: &SqlitePool, id: &str) -> Result<Option<String>, sql
     Ok(row.map(|r| r.get::<String, _>("owner")))
 }
 
-/// 升级前就存在、还没有 owner 的合集，先收进一个谁的 cookie 都对不上的空间。
-/// 管理口令登录后由 `claim_legacy` 交回当时那台浏览器。已经收过就不动。
+/// 升级前就存在、还没有 owner 的合集，收进一个页面拿不到的空间。
+/// 公网列表不再出现；管理页仍能看见并删除。已经收过就不动。
 pub async fn park_legacy(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let parked: Option<String> =
@@ -181,35 +181,25 @@ pub async fn park_legacy(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// 把升级前的合集交给这台浏览器。没有待认领数据时返回 0。
-pub async fn claim_legacy(pool: &SqlitePool, owner: &str) -> Result<u64, sqlx::Error> {
+/// 删掉这一页名下的全部合集。转写缓存不动。
+pub async fn delete_owner(pool: &SqlitePool, owner: &str) -> Result<u64, sqlx::Error> {
     if owner.is_empty() {
         return Ok(0);
     }
     let mut tx = pool.begin().await?;
-    let legacy: Option<String> =
-        sqlx::query_scalar("SELECT value FROM app_meta WHERE key = 'legacy_owner'")
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some(legacy) = legacy else {
-        tx.commit().await?;
-        return Ok(0);
-    };
-    if legacy == owner {
-        tx.commit().await?;
-        return Ok(0);
-    }
-    let moved = sqlx::query("UPDATE collections SET owner = ? WHERE owner = ?")
+    sqlx::query(
+        "DELETE FROM collection_items WHERE collection_id IN (SELECT id FROM collections WHERE owner = ?)",
+    )
+    .bind(owner)
+    .execute(&mut *tx)
+    .await?;
+    let removed = sqlx::query("DELETE FROM collections WHERE owner = ?")
         .bind(owner)
-        .bind(&legacy)
         .execute(&mut *tx)
         .await?
         .rows_affected();
-    sqlx::query("DELETE FROM app_meta WHERE key = 'legacy_owner'")
-        .execute(&mut *tx)
-        .await?;
     tx.commit().await?;
-    Ok(moved)
+    Ok(removed)
 }
 
 /// 删除合集及其条目，等价于 `store.delete_collection`。
@@ -350,19 +340,26 @@ pub async fn remove_urls_everywhere(
     let mut removed = 0u64;
     let mut touched = std::collections::HashSet::new();
     let mut tx = pool.begin().await?;
-    for url in urls {
-        let rows = sqlx::query("SELECT DISTINCT collection_id FROM collection_items WHERE url = ?")
-            .bind(url)
-            .fetch_all(&mut *tx)
-            .await?;
+    // 分批用 IN (...) 一次处理多条 URL，减少 SQLite 往返次数。
+    for chunk in urls.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let select_sql = format!(
+            "SELECT DISTINCT collection_id FROM collection_items WHERE url IN ({placeholders})"
+        );
+        let mut query = sqlx::query(&select_sql);
+        for url in chunk {
+            query = query.bind(url);
+        }
+        let rows = query.fetch_all(&mut *tx).await?;
         for row in rows {
             touched.insert(row.get::<String, _>("collection_id"));
         }
-        let result = sqlx::query("DELETE FROM collection_items WHERE url = ?")
-            .bind(url)
-            .execute(&mut *tx)
-            .await?;
-        removed += result.rows_affected();
+        let delete_sql = format!("DELETE FROM collection_items WHERE url IN ({placeholders})");
+        let mut delete = sqlx::query(&delete_sql);
+        for url in chunk {
+            delete = delete.bind(url);
+        }
+        removed += delete.execute(&mut *tx).await?.rows_affected();
     }
     let now = crate::util::now_ts();
     for id in touched {
