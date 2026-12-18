@@ -824,10 +824,102 @@ pub async fn playurl(
     Ok((out, data))
 }
 
+/// BV 号只有这一种形状。用来挡住播放代理里的路径穿越。
+pub fn valid_bvid(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("BV") else {
+        return false;
+    };
+    rest.len() == 10 && rest.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// 外链播放器没有跳转接口。这里取一条自带音画的 mp4，交给页面里的 video 拖动。
+pub fn progressive_url(play: &Value) -> Option<String> {
+    let url = play
+        .pointer("/data/durl/0/url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if url.starts_with("https://") {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+pub async fn progressive_mp4(
+    settings: &Settings,
+    http: &reqwest::Client,
+    bvid: &str,
+    page: i64,
+) -> AppResult<String> {
+    if !valid_bvid(bvid) {
+        return Err(AppError::InvalidInput("无法识别 BV 号".into()));
+    }
+    let page = page.max(1);
+    let data = fetch_view(settings, http, bvid).await?;
+    let rows = current_pages(&data);
+    let cid = rows
+        .iter()
+        .find(|row| row.page == page)
+        .or_else(|| rows.first())
+        .map(|row| row.cid)
+        .unwrap_or(0);
+    if cid <= 0 {
+        return Err(AppError::ExternalService("没有拿到可播放的视频".into()));
+    }
+    let cid_str = cid.to_string();
+    let mut req = http.get("https://api.bilibili.com/x/player/playurl");
+    for (key, value) in bili_headers(settings) {
+        req = req.header(key, value);
+    }
+    let play: Value = req
+        .query(&[
+            ("bvid", bvid),
+            ("cid", cid_str.as_str()),
+            ("qn", "64"),
+            ("fnval", "1"),
+            ("platform", "html5"),
+        ])
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|_| AppError::ExternalService("播放地址获取失败".into()))?
+        .json()
+        .await
+        .map_err(|_| AppError::ExternalService("播放地址获取失败".into()))?;
+    if play.get("code").and_then(Value::as_i64) != Some(0) {
+        return Err(AppError::ExternalService(
+            play.get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("播放地址获取失败")
+                .to_string(),
+        ));
+    }
+    progressive_url(&play).ok_or_else(|| AppError::ExternalService("没有拿到可播放的视频".into()))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{page_target, pick_speech_audio, series_payload};
+    use super::{page_target, pick_speech_audio, progressive_url, series_payload, valid_bvid};
     use serde_json::json;
+
+    #[test]
+    fn bvid_and_progressive_url_reject_anything_else() {
+        assert!(valid_bvid("BV1GJ411x7h7"));
+        assert!(!valid_bvid("BV1"));
+        assert!(!valid_bvid("BV1GJ411x7h7extra"));
+        assert!(!valid_bvid("../etc/passwd"));
+        let play = json!({ "data": { "durl": [{ "url": "https://upos.bilivideo.com/a.mp4" }] } });
+        assert_eq!(
+            progressive_url(&play).as_deref(),
+            Some("https://upos.bilivideo.com/a.mp4")
+        );
+        assert!(progressive_url(
+            &json!({ "data": { "durl": [{ "url": "http://127.0.0.1/a.mp4" }] } })
+        )
+        .is_none());
+        assert!(progressive_url(&json!({ "data": {} })).is_none());
+    }
 
     #[test]
     fn speech_audio_picks_lowest_bandwidth() {

@@ -1,6 +1,6 @@
 //! 选集与多链接：列出分集，并按顺序提取文字或下载。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -53,6 +53,22 @@ fn take_urls(body: &Value) -> AppResult<Vec<String>> {
         )));
     }
     Ok(urls)
+}
+
+fn title_hints(raw: Option<&Value>) -> HashMap<String, String> {
+    let mut titles = HashMap::new();
+    let Some(map) = raw.and_then(Value::as_object) else {
+        return titles;
+    };
+    for (key, value) in map {
+        let url = urlnorm::stable_url(&urlnorm::normalize_url(key));
+        let title = value.as_str().unwrap_or("").trim();
+        if url.is_empty() || title.is_empty() {
+            continue;
+        }
+        titles.insert(url, crate::domain::opts::take_chars(title, 120));
+    }
+    titles
 }
 
 fn label_of(url: &str) -> String {
@@ -495,6 +511,7 @@ pub async fn download_batch(
         .get("refresh")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let titles = title_hints(body.get("titles"));
     let archive_name = downloader::safe_name(
         body.get("filename")
             .and_then(Value::as_str)
@@ -523,11 +540,20 @@ pub async fn download_batch(
             let task_kind = kind.to_string();
             let lock_state = state.clone();
             let task_state = state.clone();
+            let hinted = titles.get(url).cloned().unwrap_or_default();
             let lock_key = format!("{url}|download|{kind}");
             let mut task = AbortOnDrop(tokio::spawn(async move {
                 let lock = lock_state.lock_for(&lock_key).clone();
                 let _guard = lock.lock().await;
-                downloader::prepare(&task_state, &task_url, &task_kind, refresh, Some(&tx)).await
+                downloader::prepare(
+                    &task_state,
+                    &task_url,
+                    &task_kind,
+                    refresh,
+                    Some(&tx),
+                    &hinted,
+                )
+                .await
             }));
             let mut open = true;
             let result = loop {
@@ -666,5 +692,19 @@ mod tests {
         assert_eq!(archive.len(), 2);
         assert!(archive.by_name("剧集.mp4").is_ok());
         assert!(archive.by_name("剧集_2.mp4").is_ok());
+    }
+
+    #[test]
+    fn title_hints_use_the_stable_episode_url() {
+        let raw = serde_json::json!({
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=2&vd_source=abc": "第二集"
+        });
+        let titles = super::title_hints(Some(&raw));
+        assert_eq!(
+            titles
+                .get("https://www.bilibili.com/video/BV1xx411c7mD?p=2")
+                .map(String::as_str),
+            Some("第二集")
+        );
     }
 }

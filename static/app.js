@@ -106,8 +106,125 @@ function job(name) {
   return ctrl.signal;
 }
 
+function jobFor(url, name) {
+  const key = `${normalizeInput(url)}|${name}`;
+  jobs[key]?.abort();
+  const ctrl = new AbortController();
+  jobs[key] = ctrl;
+  return ctrl.signal;
+}
+
 function abortAll() {
   for (const ctrl of Object.values(jobs)) ctrl.abort();
+}
+
+// 这一页里打开过的视频。切到首页或合集时不把进行中的总结掐掉，回来直接接着看。
+const sessions = new Map();
+
+function blankSession(url) {
+  return {
+    url,
+    token: 0,
+    content: null,
+    sentences: [],
+    summary: "",
+    chapters: [],
+    chapterDetail: null,
+    highlights: null,
+    shots: [],
+    polish: null,
+    messages: [],
+    statusText: "",
+    statusKind: "",
+    pct: null,
+    error: "",
+    busy: {},
+    tab: "summary",
+    series: null,
+  };
+}
+
+function sessionOf(url) {
+  const key = normalizeInput(url);
+  let saved = sessions.get(key);
+  if (!saved) {
+    saved = blankSession(key);
+    sessions.set(key, saved);
+  }
+  return saved;
+}
+
+function rememberSession(saved, url) {
+  const key = normalizeInput(url);
+  if (key) sessions.set(key, saved);
+}
+
+function showing(saved) {
+  return state.view === "video" && state.url === saved.url && state.token === saved.token;
+}
+
+function showSession(saved, options = {}) {
+  const same = state.view === "video" && state.url === saved.url && state.token === saved.token;
+  state.view = "video";
+  state.collection = null;
+  state.url = saved.url;
+  state.token = saved.token;
+  state.content = saved.content;
+  state.sentences = saved.sentences;
+  state.summary = saved.summary;
+  state.chapters = saved.chapters;
+  state.chapterDetail = saved.chapterDetail;
+  state.highlights = saved.highlights;
+  state.shots = saved.shots;
+  state.polish = saved.polish;
+  state.messages = chats[saved.url] ? chats[saved.url].slice() : saved.messages.slice();
+  state.statusText = saved.statusText;
+  state.statusKind = saved.statusKind;
+  state.pct = saved.pct;
+  state.error = saved.error;
+  state.busy = saved.busy;
+  state.tab = saved.tab || "summary";
+  state.series = saved.series;
+  state.summaryEdit = Object.prototype.hasOwnProperty.call(summaryEdits, saved.url) ? summaryEdits[saved.url] : null;
+  state.editing = false;
+  if (options.push !== false) setUrlParam(saved.url);
+  if (!same) enterVideo();
+  else {
+    paintMeta();
+    paintPlayer();
+    paintChat();
+    paintSuggest();
+    paintTabs();
+    paintTools();
+    paintDoc();
+  }
+}
+
+function reusable(saved) {
+  if (!saved) return false;
+  if (saved.busy.transcript || saved.busy.summary) return true;
+  return saved.sentences.length > 0 || !!saved.summary;
+}
+
+function captureVisible() {
+  if (state.view !== "video" || !state.url) return;
+  const saved = sessions.get(normalizeInput(state.url));
+  if (!saved || saved.token !== state.token) return;
+  saved.content = state.content;
+  saved.sentences = state.sentences;
+  saved.summary = state.summary;
+  saved.chapters = state.chapters;
+  saved.chapterDetail = state.chapterDetail;
+  saved.highlights = state.highlights;
+  saved.shots = state.shots;
+  saved.polish = state.polish;
+  saved.messages = state.messages.slice();
+  saved.series = state.series;
+  saved.tab = state.tab;
+  saved.statusText = state.statusText;
+  saved.statusKind = state.statusKind;
+  saved.pct = state.pct;
+  saved.error = state.error;
 }
 
 async function api(path, options = {}) {
@@ -349,63 +466,129 @@ function textWithTimes(text, parent) {
   if (last < source.length) appendPlain(source.slice(last), parent);
 }
 
-function renderMarkdown(markdown, root) {
-  const lines = String(markdown || "").split("\n");
-  let list = null;
-  let tagMode = false;
-  const endList = () => {
-    list = null;
-  };
-  for (const line of lines) {
-    const heading = /^(#{1,4})\s+(.*)$/.exec(line);
-    if (heading) {
-      endList();
-      tagMode = heading[2].trim() === "标签";
-      const node = h(heading[1].length <= 2 ? "h3" : "h4");
-      textWithTimes(heading[2], node);
-      root.append(node);
-      continue;
-    }
-    if (tagMode && line.trim()) {
-      const wrap = h("div", { class: "tags" });
-      for (const tag of line.split(/[\s,，、#]+/).filter(Boolean)) {
-        wrap.append(h("span", { class: "tag", text: `#${tag}` }));
-      }
-      root.append(wrap);
-      tagMode = false;
-      continue;
-    }
-    const item = /^\s*[-*]\s+(.*)$/.exec(line);
-    if (item) {
-      if (!list) {
-        list = h("ul");
-        root.append(list);
-      }
-      const li = h("li");
-      textWithTimes(item[1], li);
-      list.append(li);
-      continue;
-    }
-    const ordered = /^\s*\d+[.)]\s+(.*)$/.exec(line);
-    if (ordered) {
-      if (!list || list.tagName !== "OL") {
-        list = h("ol");
-        root.append(list);
-      }
-      const li = h("li");
-      textWithTimes(ordered[1], li);
-      list.append(li);
-      continue;
-    }
-    if (!line.trim()) {
-      endList();
-      continue;
-    }
-    endList();
-    const p = h("p");
-    textWithTimes(line, p);
-    root.append(p);
+function renderMarkdownLine(line, root, st) {
+  const heading = /^(#{1,4})\s+(.*)$/.exec(line);
+  if (heading) {
+    st.list = null;
+    st.tagMode = heading[2].trim() === "标签";
+    const node = h(heading[1].length <= 2 ? "h3" : "h4");
+    textWithTimes(heading[2], node);
+    root.append(node);
+    return;
   }
+  if (st.tagMode && line.trim()) {
+    const wrap = h("div", { class: "tags" });
+    for (const tag of line.split(/[\s,，、#]+/).filter(Boolean)) {
+      wrap.append(h("span", { class: "tag", text: `#${tag}` }));
+    }
+    root.append(wrap);
+    st.tagMode = false;
+    return;
+  }
+  const item = /^\s*[-*]\s+(.*)$/.exec(line);
+  if (item) {
+    if (!st.list || st.list.tagName !== "UL") {
+      st.list = h("ul");
+      root.append(st.list);
+    }
+    const li = h("li");
+    textWithTimes(item[1], li);
+    st.list.append(li);
+    return;
+  }
+  const ordered = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+  if (ordered) {
+    if (!st.list || st.list.tagName !== "OL") {
+      st.list = h("ol");
+      root.append(st.list);
+    }
+    const li = h("li");
+    textWithTimes(ordered[1], li);
+    st.list.append(li);
+    return;
+  }
+  if (!line.trim()) {
+    st.list = null;
+    return;
+  }
+  st.list = null;
+  const p = h("p");
+  textWithTimes(line, p);
+  root.append(p);
+}
+
+function renderMarkdown(markdown, root) {
+  const st = { list: null, tagMode: false };
+  for (const line of String(markdown || "").split("\n")) renderMarkdownLine(line, root, st);
+}
+
+function markdownSnapshot(root, st) {
+  return {
+    childCount: root.childNodes.length,
+    list: st.list,
+    listCount: st.list && st.list.isConnected ? st.list.childNodes.length : 0,
+  };
+}
+
+function restoreMarkdown(root, snap) {
+  while (root.childNodes.length > snap.childCount) root.lastChild.remove();
+  if (snap.list && snap.list.isConnected) {
+    while (snap.list.childNodes.length > snap.listCount) snap.list.lastChild.remove();
+  }
+}
+
+// 流式总结只补上新写完的行。最后一行还没换行，单独重画，避免每来一个字就清空全文。
+function syncMarkdown(root, text) {
+  const next = String(text || "");
+  const prev = root._mdText || "";
+  if (next === prev) return;
+  if (!next.startsWith(prev)) {
+    root.replaceChildren();
+    root._mdText = "";
+    root._mdComplete = 0;
+    root._mdState = { list: null, tagMode: false };
+    root._mdSnap = null;
+  }
+  if (root._mdSnap) restoreMarkdown(root, root._mdSnap);
+  const lines = next.split("\n");
+  const completeCount = Math.max(0, lines.length - 1);
+  let start = root._mdComplete || 0;
+  if (start > completeCount) {
+    root.replaceChildren();
+    root._mdComplete = 0;
+    root._mdState = { list: null, tagMode: false };
+    root._mdSnap = null;
+    start = 0;
+  }
+  const st = root._mdState || { list: null, tagMode: false };
+  root._mdState = st;
+  for (let i = start; i < completeCount; i += 1) renderMarkdownLine(lines[i], root, st);
+  root._mdComplete = completeCount;
+  root._mdSnap = markdownSnapshot(root, st);
+  if (lines[completeCount]) {
+    renderMarkdownLine(lines[completeCount], root, { list: st.list, tagMode: st.tagMode });
+  }
+  root._mdText = next;
+}
+
+let summaryFrame = 0;
+let summaryToken = 0;
+function scheduleSummaryPaint(token) {
+  if (token !== state.token) return;
+  if (summaryFrame) return;
+  summaryFrame = requestAnimationFrame(() => {
+    summaryFrame = 0;
+    if (token !== state.token || state.tab !== "summary" || state.editing) return;
+    const body = $("doc-body");
+    const root = document.getElementById("summary-md");
+    if (!body || !root) {
+      paintDoc();
+      return;
+    }
+    const near = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
+    syncMarkdown(root, displaySummary());
+    if (near) body.scrollTop = body.scrollHeight;
+  });
 }
 
 function questionsFrom(markdown) {
@@ -692,7 +875,16 @@ function paintHome() {
   state.collection = null;
   const main = h("main", { id: "main" });
   const form = h("form", { class: "composer", id: "url-form" },
-    h("textarea", { id: "url-input", rows: "1", placeholder: "粘贴链接或一次粘贴多条。哔哩哔哩多分集会列出全部选集" }),
+    h("textarea", {
+      id: "url-input",
+      rows: "1",
+      placeholder: "粘贴链接或一次粘贴多条。哔哩哔哩多分集会列出全部选集",
+      spellcheck: "false",
+      autocomplete: "off",
+      autocapitalize: "off",
+      autocorrect: "off",
+      translate: "no",
+    }),
     h("button", { class: "primary", type: "submit", text: "提取文字" }));
   const pills = h("div", { class: "pills" },
     h("span", { class: "pill-lite", text: "全文总结" }),
@@ -717,14 +909,30 @@ function paintHome() {
     submitComposer($("url-input").value);
   });
   input?.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       form.requestSubmit();
     }
   });
-  input?.addEventListener("input", () => {
-    input.style.height = "auto";
+  // 哔哩哔哩复制出来的剪贴板常带一大段 HTML。默认粘贴会让浏览器去解析它，页面会卡死。
+  // 这里只收纯文本。高度放到下一帧再量，避免和布局互相触发。
+  let resize = 0;
+  const fit = () => {
+    input.style.height = "0px";
     input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
+  };
+  input?.addEventListener("paste", (event) => {
+    const text = event.clipboardData?.getData("text/plain");
+    if (!text) return;
+    event.preventDefault();
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? start;
+    input.setRangeText(text, start, end, "end");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  input?.addEventListener("input", () => {
+    cancelAnimationFrame(resize);
+    resize = requestAnimationFrame(fit);
   });
 }
 
@@ -734,7 +942,7 @@ function mountVideo() {
   stage.append(
     h("div", { class: "player", id: "player" },
       h("iframe", { id: "player-frame", allow: "autoplay; fullscreen", allowfullscreen: "true", referrerpolicy: "no-referrer" }),
-      h("video", { id: "player-video", controls: "controls", playsinline: "true", hidden: "hidden" }),
+      h("video", { id: "player-video", controls: "controls", playsinline: "true", preload: "metadata", hidden: "hidden" }),
       h("img", { id: "player-fallback", alt: "", hidden: "hidden", referrerpolicy: "no-referrer" })),
     h("div", { class: "meta", id: "meta" }),
     h("section", { class: "chat" },
@@ -762,6 +970,17 @@ function mountVideo() {
   });
   paintMeta();
   paintPlayer();
+  $("player-video")?.addEventListener("error", () => {
+    const video = $("player-video");
+    if (!video?.dataset.src || video.hidden || isDouyin()) return;
+    const failed = video.dataset.src;
+    video.dataset.src = "";
+    video.removeAttribute("src");
+    video.hidden = true;
+    const frame = $("player-frame");
+    if (frame) frame.dataset.fallback = failed;
+    showEmbed(state.time, true);
+  });
   paintChat();
   paintSuggest();
   paintTabs();
@@ -813,15 +1032,62 @@ function douyinPlaySrc() {
   return id ? `/api/v1/videos/play/${id}` : "";
 }
 
+function biliPlaySrc() {
+  const bvid = bvidOf(state.url, state.content?.videoId);
+  if (!bvid) return "";
+  return `/api/v1/videos/bili-play/${encodeURIComponent(bvid)}?p=${pageFrom(state.url)}`;
+}
+
+function directPlaySrc() {
+  if (isDouyin()) return douyinPlaySrc();
+  const src = biliPlaySrc();
+  const frame = $("player-frame");
+  if (src && frame?.dataset.fallback === src) return "";
+  return src;
+}
+
+function showEmbed(time, forceTime) {
+  const frame = $("player-frame");
+  const video = $("player-video");
+  const fallback = $("player-fallback");
+  if (video) {
+    video.hidden = true;
+    video.pause();
+  }
+  if (!frame) return;
+  const base = playerSrc(state.url, 0);
+  if (!base) {
+    frame.hidden = true;
+    if (fallback) {
+      fallback.hidden = !state.content?.cover;
+      fallback.src = state.content?.cover || "";
+    }
+    return;
+  }
+  const sameVideo = frame.dataset.base === base;
+  if (!sameVideo || forceTime) {
+    const next = playerSrc(state.url, forceTime ? time : 0);
+    frame.dataset.base = base;
+    if (frame.dataset.timeSrc !== next) {
+      frame.dataset.timeSrc = next;
+      frame.src = next;
+    }
+  }
+  frame.hidden = false;
+  if (fallback) fallback.hidden = true;
+}
+
 function paintPlayer() {
   const frame = $("player-frame");
   const video = $("player-video");
   const fallback = $("player-fallback");
-  const playUrl = isDouyin() ? douyinPlaySrc() : "";
+  const playUrl = directPlaySrc();
   if (playUrl && video) {
     if (frame) {
       frame.hidden = true;
       frame.removeAttribute("src");
+      delete frame.dataset.base;
+      delete frame.dataset.timeSrc;
     }
     video.hidden = false;
     if (video.dataset.src !== playUrl) {
@@ -835,22 +1101,12 @@ function paintPlayer() {
   if (video) {
     video.hidden = true;
     video.pause();
-    video.removeAttribute("src");
-  }
-  if (!frame) return;
-  const src = playerSrc(state.url, 0);
-  if (src) {
-    if (frame.dataset.base !== src) {
-      frame.dataset.base = src;
-      frame.src = src;
+    if (video.dataset.src) {
+      video.removeAttribute("src");
+      video.dataset.src = "";
     }
-    frame.hidden = false;
-    if (fallback) fallback.hidden = true;
-  } else if (fallback) {
-    frame.hidden = true;
-    fallback.hidden = !state.content?.cover;
-    fallback.src = state.content?.cover || "";
   }
+  showEmbed(0, false);
 }
 
 function paintChat() {
@@ -867,6 +1123,28 @@ function paintChat() {
     log.append(bubble);
   }
   if (near) log.scrollTop = log.scrollHeight;
+}
+
+let chatFrame = 0;
+let chatToken = 0;
+function scheduleChatPaint(token) {
+  chatToken = token;
+  if (chatFrame) return;
+  chatFrame = requestAnimationFrame(() => {
+    chatFrame = 0;
+    if (chatToken !== state.token) return;
+    const log = $("chat-log");
+    const last = state.messages[state.messages.length - 1];
+    const bubble = log?.querySelector(".bubble.assistant:last-child");
+    if (!log || !last || last.role !== "assistant" || !bubble) {
+      paintChat();
+      return;
+    }
+    const near = log.scrollHeight - log.scrollTop - log.clientHeight < 90;
+    bubble.replaceChildren();
+    textWithTimes(last.content || (state.chatBusy ? "…" : ""), bubble);
+    if (near) log.scrollTop = log.scrollHeight;
+  });
 }
 
 function paintSuggest() {
@@ -1019,7 +1297,9 @@ function renderSummary(body) {
       state.busy.summary ? "字幕到手后会自动写摘要和亮点。" : "可以重新总结。"));
     return;
   }
-  renderMarkdown(text, body);
+  const root = h("div", { id: "summary-md" });
+  body.append(root);
+  syncMarkdown(root, text);
 }
 
 function renderChapters(body) {
@@ -1226,19 +1506,26 @@ function renderFrames(body) {
   body.append(grid);
 }
 
+let seekGen = 0;
 function seek(time) {
   state.time = Math.max(0, Number(time) || 0);
   const video = $("player-video");
-  if (video && !video.hidden && video.src) {
-    try {
-      video.currentTime = state.time;
-    } catch {
-      /* ignore */
-    }
+  if (video && !video.hidden && video.dataset.src) {
+    const gen = ++seekGen;
+    const jump = () => {
+      if (gen !== seekGen || video.hidden) return;
+      try {
+        video.currentTime = state.time;
+      } catch {
+        /* 元数据还没到时，等 loadedmetadata 再跳 */
+      }
+    };
+    if (video.readyState >= 1) jump();
+    else video.addEventListener("loadedmetadata", jump, { once: true });
+    const play = video.play();
+    if (play && typeof play.catch === "function") play.catch(() => {});
   } else {
-    const frame = $("player-frame");
-    const src = playerSrc(state.url, state.time);
-    if (frame && src) frame.src = src;
+    showEmbed(state.time, true);
   }
   document.querySelectorAll(".line.active").forEach((node) => node.classList.remove("active"));
   const index = state.sentences.findIndex((line, i) => {
@@ -1280,99 +1567,185 @@ async function openUrl(raw, options = {}) {
     toast("请输入视频链接");
     return;
   }
-  abortAll();
-  const token = ++state.token;
-  resetVideo();
-  state.url = url;
-  state.view = "video";
-  state.collection = null;
-  state.summaryEdit = Object.prototype.hasOwnProperty.call(summaryEdits, url) ? summaryEdits[url] : null;
-  state.messages = chats[url] ? chats[url].slice() : [];
-  if (options.push !== false) setUrlParam(url);
-  enterVideo();
+  const refresh = !!(options.refresh || state.ignoreCache);
+  if (normalizeInput(state.url) !== url) captureVisible();
+  const saved = sessions.get(url);
+  if (!refresh && reusable(saved)) {
+    showSession(saved, options);
+    if (!saved.series) loadSeries(saved.url, saved.token);
+    return;
+  }
+  const session = sessionOf(url);
+  jobs[`${session.url}|summary`]?.abort();
+  jobs[`${url}|summary`]?.abort();
+  jobs[`${url}|transcript`]?.abort();
+  const token = ++session.token;
+  session.content = null;
+  session.sentences = [];
+  session.summary = "";
+  session.chapters = [];
+  session.chapterDetail = null;
+  session.highlights = null;
+  session.shots = [];
+  session.polish = null;
+  session.messages = [];
+  session.series = null;
+  session.error = "";
+  session.busy = { transcript: true };
+  session.statusText = "正在解析视频…";
+  session.statusKind = "run";
+  session.pct = null;
+  session.tab = "summary";
+  showSession(session, options);
   loadSeries(url, token);
   try {
-    await sse("/api/v1/videos/transcript", withAi({ url, refresh: !!(options.refresh || state.ignoreCache) }), (event, data) => {
-      if (token !== state.token) return;
+    await sse("/api/v1/videos/transcript", withAi({ url, refresh }), (event, data) => {
+      if (token !== session.token) return;
       if (event === "meta") {
-        state.content = data.content || {};
-        if (state.content.url) state.url = state.content.url;
-        if (Array.isArray(state.content.chapters)) state.chapters = state.content.chapters;
-        remember(state.content);
-        paintMeta();
-        paintPlayer();
-        setUrlParam(state.url);
+        session.content = data.content || {};
+        if (Array.isArray(session.content.chapters)) session.chapters = session.content.chapters;
+        if (session.content.url) {
+          session.url = session.content.url;
+          rememberSession(session, session.url);
+        }
+        remember(session.content);
+        if (showing(session)) {
+          state.content = session.content;
+          state.chapters = session.chapters;
+          state.url = session.url;
+          paintMeta();
+          paintPlayer();
+          setUrlParam(session.url);
+        }
       } else if (event === "stage" || event === "progress") {
         const known = Number(data.pct);
-        const pct = Number.isFinite(known) ? known : (data.stage === "asr" ? 32 : 14);
-        setStatus(data.message || "正在处理…", "run", pct);
+        session.statusText = data.message || "正在处理…";
+        session.statusKind = "run";
+        session.pct = Number.isFinite(known) ? known : (data.stage === "asr" ? 32 : 14);
+        if (showing(session)) setStatus(session.statusText, "run", session.pct);
       } else if (event === "transcript") {
-        state.sentences = (data.lines || []).map((line) => ({
+        session.sentences = (data.lines || []).map((line) => ({
           start: Number(line.start) || 0,
           end: Number(line.end) || 0,
           text: line.text || "",
           source: line.text || "",
           translation: "",
         }));
-        applyLineEdits();
-        paintMeta();
-        if (state.tab === "script" || state.tab === "translate") paintDoc();
+        if (showing(session)) {
+          state.sentences = session.sentences;
+          applyLineEdits();
+          session.sentences = state.sentences;
+          paintMeta();
+          if (state.tab === "script" || state.tab === "translate") paintDoc();
+        }
       }
-    }, job("transcript"));
+    }, jobFor(url, "transcript"));
   } catch (error) {
-    if (error.name === "AbortError" || token !== state.token) return;
-    state.error = error.message;
-    setStatus("解析失败", "err");
-    paintDoc();
+    if (error.name === "AbortError" || token !== session.token) return;
+    session.error = error.message;
+    session.statusText = "解析失败";
+    session.statusKind = "err";
+    session.busy.transcript = false;
+    if (showing(session)) {
+      state.error = session.error;
+      setStatus(session.statusText, "err");
+      paintDoc();
+    }
     return;
   }
-  if (token !== state.token) return;
-  if (!state.sentences.length) {
-    state.error = "没有获取到字幕内容";
-    setStatus(state.error, "err");
-    paintDoc();
+  session.busy.transcript = false;
+  if (token !== session.token) return;
+  if (!session.sentences.length) {
+    session.error = "没有获取到字幕内容";
+    session.statusText = session.error;
+    session.statusKind = "err";
+    if (showing(session)) {
+      state.error = session.error;
+      setStatus(session.statusText, "err");
+      paintDoc();
+    }
     return;
   }
-  setStatus("转写完成", "ok");
-  await runSummary(!!(options.refresh || state.ignoreCache), token);
+  session.statusText = "转写完成";
+  session.statusKind = "ok";
+  session.pct = null;
+  if (showing(session)) setStatus(session.statusText, "ok");
+  await runSummary(refresh, token, session);
 }
 
-async function runSummary(refresh, token = state.token) {
-  state.busy.summary = true;
-  state.summary = "";
-  setStatus("正在生成总结…", "run", 96);
-  paintDoc();
+async function runSummary(refresh, token = state.token, session = sessionOf(state.url)) {
+  if (!session?.url) return;
+  const gen = (session.summaryGen || 0) + 1;
+  session.summaryGen = gen;
+  session.busy.summary = true;
+  session.summary = "";
+  session.statusText = "正在生成总结…";
+  session.statusKind = "run";
+  session.pct = 96;
+  if (showing(session)) {
+    state.busy = session.busy;
+    state.summary = "";
+    setStatus(session.statusText, "run", 96);
+    paintDoc();
+  }
   try {
-    await sse("/api/v1/videos/analyze", withAi({ url: state.url, refresh: !!refresh }), (event, data) => {
-      if (token !== state.token) return;
+    await sse("/api/v1/videos/analyze", withAi({ url: session.url, refresh: !!refresh }), (event, data) => {
+      if (token !== session.token) return;
       if (event === "meta" && data.content) {
-        state.content = { ...state.content, ...data.content };
-        paintMeta();
+        session.content = { ...session.content, ...data.content };
+        if (showing(session)) {
+          state.content = session.content;
+          paintMeta();
+        }
       } else if (event === "delta") {
-        state.summary += data.text || "";
-        if (state.tab === "summary" && !state.editing) paintDoc();
+        session.summary += data.text || "";
+        if (showing(session)) {
+          state.summary = session.summary;
+          if (state.tab === "summary" && !state.editing) scheduleSummaryPaint(token);
+        }
       } else if (event === "summary") {
-        state.summary = data.text || state.summary;
-        if (state.tab === "summary" && !state.editing) paintDoc();
-        paintMeta();
-        paintSuggest();
+        session.summary = data.text || session.summary;
+        if (showing(session)) {
+          state.summary = session.summary;
+          if (state.tab === "summary" && !state.editing) scheduleSummaryPaint(token);
+          paintMeta();
+          paintSuggest();
+        }
       } else if (event === "chapters") {
-        state.chapters = Array.isArray(data.chapters) ? data.chapters : [];
-        if (state.tab === "chapters") paintDoc();
+        session.chapters = Array.isArray(data.chapters) ? data.chapters : [];
+        if (showing(session) && state.tab === "chapters") {
+          state.chapters = session.chapters;
+          paintDoc();
+        }
       } else if (event === "stage") {
-        setStatus(data.message || "正在生成总结…", "run", 96);
+        session.statusText = data.message || "正在生成总结…";
+        session.statusKind = "run";
+        if (showing(session)) setStatus(session.statusText, "run", 96);
       }
-    }, job("summary"));
-    if (token !== state.token) return;
-    setStatus("总结完成", "ok");
-    paintSuggest();
+    }, jobFor(session.url, "summary"));
+    if (token !== session.token) return;
+    session.statusText = "总结完成";
+    session.statusKind = "ok";
+    session.pct = null;
+    if (showing(session)) {
+      setStatus(session.statusText, "ok");
+      paintSuggest();
+    }
   } catch (error) {
-    if (error.name === "AbortError" || token !== state.token) return;
-    state.error = error.message;
-    setStatus("总结失败", "err");
-    if (state.tab === "summary") paintDoc();
+    if (error.name === "AbortError" || token !== session.token) return;
+    session.error = error.message;
+    session.statusText = "总结失败";
+    session.statusKind = "err";
+    if (showing(session)) {
+      state.error = session.error;
+      setStatus(session.statusText, "err");
+      if (state.tab === "summary") paintDoc();
+    }
   } finally {
-    state.busy.summary = false;
+    if (session.summaryGen === gen) {
+      session.busy.summary = false;
+      if (showing(session)) state.busy = session.busy;
+    }
   }
 }
 
@@ -1404,7 +1777,7 @@ async function sendChat(raw) {
     }), (event, data) => {
       if (token !== state.token || event !== "delta") return;
       state.messages[state.messages.length - 1].content += data.text || "";
-      paintChat();
+      scheduleChatPaint(token);
     }, job("chat"));
     saveChat();
   } catch (error) {
@@ -1638,38 +2011,90 @@ function downloadText(filename, text, type) {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
-function startFileDownload(kind, fileUrl) {
-  let frame = $("download-frame");
-  if (!frame) {
-    frame = h("iframe", { id: "download-frame", name: "download-frame" });
-    frame.style.display = "none";
-    document.body.append(frame);
-    frame.addEventListener("load", () => {
-      let text = "";
-      try {
-        text = (frame.contentDocument?.body?.innerText || "").trim();
-      } catch {
-        return;
-      }
-      if (!text) return;
-      let message = text;
-      try {
-        const data = JSON.parse(text);
-        if (data.error) message = data.error;
-      } catch { /* 接口用纯文本返回错误时直接显示 */ }
-      toast(message);
-    });
+function progressToast(text) {
+  const box = $("toast");
+  const label = h("span");
+  const bar = h("span");
+  const track = h("div", { class: "progress indet" }, bar);
+  box.replaceChildren(h("div", { class: "toast-progress" }, label, track));
+  box.hidden = false;
+  clearTimeout(toast.timer);
+  let closed = false;
+  let current = text || "正在处理…";
+  const paint = (pct) => {
+    if (pct == null || !Number.isFinite(Number(pct))) {
+      track.className = "progress indet";
+      bar.style.width = "";
+      label.textContent = current;
+      return;
+    }
+    const value = Math.max(0, Math.min(100, Number(pct)));
+    track.className = "progress";
+    bar.style.width = `${value}%`;
+    label.textContent = `${current} ${Math.round(value)}%`;
+  };
+  paint(null);
+  return {
+    update(message, pct) {
+      if (closed) return;
+      if (message) current = message;
+      paint(pct);
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      if (box.contains(track)) box.hidden = true;
+    },
+  };
+}
+
+function mediaFilename(title, kind) {
+  const ext = kind === "audio" ? ".m4a" : ".mp4";
+  let name = String(title || "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").trim().replace(/^\.+|\.+$/g, "");
+  name = name.replace(/\.(mp4|m4a|zip)$/i, "").trim();
+  if (!name || name === "..") return kind === "audio" ? "audio.m4a" : "video.mp4";
+  return `${Array.from(name).slice(0, 80).join("")}${ext}`;
+}
+
+function titleForUrl(url) {
+  const episode = (state.picker?.series?.episodes || []).find((item) => item.url === url);
+  if (episode?.title) return episode.title;
+  if (state.url === url && state.content?.title) return state.content.title;
+  const item = loadHistory().find((row) => row.url === url);
+  if (item?.title && item.title !== url) return item.title;
+  return "";
+}
+
+function titlesFor(urls) {
+  const map = {};
+  for (const url of urls) {
+    const title = titleForUrl(url);
+    if (title) map[url] = title;
   }
-  const form = h("form", { method: "POST", action: "/api/v1/videos/file", target: "download-frame" });
-  form.style.display = "none";
-  const url = h("input", { type: "hidden", name: "url" });
-  url.value = fileUrl || state.url;
-  const kindInput = h("input", { type: "hidden", name: "kind" });
-  kindInput.value = kind;
-  form.append(url, kindInput);
-  document.body.append(form);
-  form.submit();
-  form.remove();
+  return map;
+}
+
+// 通过 SSE 拿下载进度，完成后用同源地址触发浏览器保存。
+async function fetchDownload(url, kind, signal, onProgress, title) {
+  let file = null;
+  await sse("/api/v1/videos/download", {
+    url,
+    kind,
+    refresh: !!state.ignoreCache,
+    title: title || titleForUrl(url),
+  }, (event, data) => {
+    if (event === "progress") onProgress?.(data.message || data.detail || "正在准备…", data.pct);
+    else if (event === "result") file = data;
+  }, signal);
+  if (!file?.url) throw new Error("下载完成但没有生成文件");
+  return file;
+}
+
+function saveDownloadedFile(file, kind, title) {
+  const named = mediaFilename(title || file.title || "", kind);
+  const fallback = kind === "audio" ? "audio.m4a" : "video.mp4";
+  const generic = named === fallback || named === "video.mp4" || named === "audio.m4a";
+  triggerBrowserDownload(file.url, generic ? (file.filename || fallback) : named);
 }
 
 async function copyText(text) {
@@ -1681,16 +2106,28 @@ async function copyText(text) {
   }
 }
 
-function downloadMedia(kind) {
+async function downloadMedia(kind) {
   if (!state.url) {
     toast("请先打开一个视频");
     return;
   }
-  toast(isDouyin()
-    ? "正在抓取抖音原片，好了会直接保存"
-    : (kind === "audio" ? "正在准备音频，好了会直接保存" : "正在准备视频，好了会直接保存"), 20000);
-  startFileDownload(kind);
-  if (kind === "video" && isDouyin()) refreshLocalPlayer();
+  const label = kind === "audio" ? "音频" : "视频";
+  const douyin = isDouyin();
+  const title = state.content?.title || "";
+  const ui = progressToast(douyin ? "正在抓取抖音原片…" : `正在准备${label}…`);
+  try {
+    const file = await fetchDownload(state.url, kind, job("download-media"), (message, pct) => {
+      ui.update(message || `正在准备${label}…`, pct);
+    }, title);
+    saveDownloadedFile(file, kind, title);
+    toast(`${label}已开始保存，请留意浏览器下载`);
+    if (kind === "video" && douyin) refreshLocalPlayer();
+  } catch (error) {
+    if (error.name === "AbortError") toast("已取消下载");
+    else toast(error.message || `${label}下载失败`);
+  } finally {
+    ui.close();
+  }
 }
 
 async function refreshLocalPlayer() {
@@ -1897,9 +2334,8 @@ async function refreshCollections() {
 }
 
 async function openCollection(id) {
-  abortAll();
+  captureVisible();
   state.view = "collection";
-  state.url = "";
   try {
     state.collection = await api(`/api/v1/collections/${encodeURIComponent(id)}`);
   } catch (error) {
@@ -2212,6 +2648,8 @@ async function loadSeries(url, token) {
       method: "POST",
       body: JSON.stringify({ url }),
     });
+    const saved = sessions.get(normalizeInput(url));
+    if (saved && token === saved.token) saved.series = data;
     if (token !== state.token) return;
     if (!data?.episodes || data.episodes.length < 2) return;
     state.series = data;
@@ -2226,11 +2664,17 @@ async function submitComposer(raw) {
     return;
   }
   const button = document.querySelector("#url-form button");
-  if (button) button.disabled = true;
+  if (button) {
+    button.disabled = true;
+    button.textContent = "正在识别…";
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
     const data = await api("/api/v1/videos/resolve", {
       method: "POST",
       body: JSON.stringify({ text }),
+      signal: ctrl.signal,
     });
     const urls = data.urls || [];
     const episodes = data.series?.episodes || [];
@@ -2270,10 +2714,15 @@ async function submitComposer(raw) {
     }
     toast("没有识别到视频链接");
   } catch (error) {
-    toast(error.message);
+    if (error.name === "AbortError") toast("识别链接超时，请再试一次");
+    else toast(error.message);
   } finally {
+    clearTimeout(timer);
     const again = document.querySelector("#url-form button");
-    if (again) again.disabled = false;
+    if (again) {
+      again.disabled = false;
+      again.textContent = "提取文字";
+    }
   }
 }
 
@@ -2290,6 +2739,16 @@ function updateSeriesCount() {
   const seconds = selected.reduce((sum, ep) => sum + (Number(ep.duration) || 0), 0);
   node.textContent = `已选 ${selected.length} / ${episodes.length}${seconds ? ` · ${fmt(seconds)}` : ""}`;
   paintSeriesRunning();
+}
+
+function seriesRowIndex(data, submitted) {
+  const episodes = state.picker?.series?.episodes || [];
+  const candidates = [data?.url, data?.sourceUrl, submitted?.[data?.index]].filter(Boolean);
+  for (const url of candidates) {
+    const found = episodes.findIndex((ep) => ep.url === url);
+    if (found >= 0) return found;
+  }
+  return Number.isInteger(data?.index) ? data.index : -1;
 }
 
 function setEpStatus(index, text, kind) {
@@ -2313,10 +2772,11 @@ function setSeriesProgress(pct, message) {
 function paintSeriesRunning() {
   const running = !!state.picker?.running;
   const selected = state.picker ? selectedEpisodeUrls().length : 0;
-  const start = $("series-start");
-  if (start) {
-    start.hidden = running;
-    start.disabled = running || selected === 0;
+  for (const id of ["series-extract", "series-download"]) {
+    const node = $(id);
+    if (!node) continue;
+    node.hidden = running;
+    node.disabled = running || selected === 0;
   }
   const stop = $("series-stop");
   if (stop) stop.hidden = !running;
@@ -2324,7 +2784,7 @@ function paintSeriesRunning() {
     const node = $(id);
     if (node) node.disabled = running;
   }
-  document.querySelectorAll(".series-list button, .series-list .ep-check").forEach((el) => {
+  document.querySelectorAll(".series-list .ep-check").forEach((el) => {
     el.disabled = running;
   });
 }
@@ -2350,8 +2810,20 @@ async function downloadSelected(urls) {
     return;
   }
   if (list.length === 1) {
-    toast("正在准备视频，好了会直接保存", 20000);
-    startFileDownload("video", list[0]);
+    const ui = progressToast("正在准备视频…");
+    const title = titleForUrl(list[0]);
+    try {
+      const file = await fetchDownload(list[0], "video", job("history-download"), (message, pct) => {
+        ui.update(message || "正在准备视频…", pct);
+      }, title);
+      saveDownloadedFile(file, "video", title);
+      toast("视频已开始保存，请留意浏览器下载");
+    } catch (error) {
+      if (error.name === "AbortError") toast("已取消下载");
+      else toast(error.message || "视频下载失败");
+    } finally {
+      ui.close();
+    }
     return;
   }
   toast(`正在下载 ${list.length} 个视频，完成后会打包保存`, 30000);
@@ -2361,8 +2833,9 @@ async function downloadSelected(urls) {
     await sse("/api/v1/videos/download-batch", {
       urls: list,
       kind: "video",
-      refresh: false,
+      refresh: !!state.ignoreCache,
       filename: "所选视频",
+      titles: titlesFor(list),
     }, (event, data) => {
       if (event === "archive") archive = data;
       else if (event === "item" && data.status !== "done") failed += 1;
@@ -2379,15 +2852,63 @@ async function downloadSelected(urls) {
       toast("没有可下载的视频");
     }
   } catch (error) {
-    if (error.name !== "AbortError") toast(error.message);
+    if (error.name === "AbortError") toast("已取消下载");
+    else toast(error.message);
   }
 }
 
 function triggerBrowserDownload(url, filename) {
-  const link = h("a", { href: url, download: filename || "" });
+  const saved = filename || "";
+  const local = typeof url === "string" && (url.startsWith("/static/downloads/") || url.startsWith("static/downloads/"));
+  const href = local && saved
+    ? `/api/v1/videos/attachment?${new URLSearchParams({ url, filename: saved })}`
+    : url;
+  const link = h("a", { href, download: saved });
   document.body.append(link);
   link.click();
-  link.remove();
+  setTimeout(() => link.remove(), 1000);
+}
+
+// 选集面板里单集下载：复用面板底部的进度条与行内状态，失败/成功都有明确提示。
+async function downloadEpisode(url, index) {
+  if (!state.picker) return;
+  if (state.picker.running) {
+    toast("正在处理中，请先等待或点击停止");
+    return;
+  }
+  state.picker.running = true;
+  paintSeriesRunning();
+  if (Number.isInteger(index)) setEpStatus(index, "准备中", "run");
+  setSeriesProgress(0, "正在准备下载…");
+  const signal = job("batch");
+  const title = Number.isInteger(index) ? (state.picker.series?.episodes?.[index]?.title || "") : titleForUrl(url);
+  try {
+    const file = await fetchDownload(url, "video", signal, (message, pct) => {
+      setSeriesProgress(pct, message);
+      if (Number.isInteger(index)) {
+        setEpStatus(index, pct != null ? `下载中 ${Math.round(Number(pct))}%` : "准备中", "run");
+      }
+    }, title);
+    saveDownloadedFile(file, "video", title);
+    if (Number.isInteger(index)) setEpStatus(index, "已保存", "ok");
+    setSeriesProgress(100, "下载完成，已开始保存");
+    toast("视频已开始保存，请留意浏览器下载");
+  } catch (error) {
+    if (error.name === "AbortError") {
+      if (Number.isInteger(index)) setEpStatus(index, "已停止", "err");
+      setSeriesProgress(0, "已停止");
+      toast("已停止");
+    } else {
+      if (Number.isInteger(index)) setEpStatus(index, "下载失败", "err");
+      setSeriesProgress(0, `下载失败：${error.message}`);
+      toast(error.message || "下载失败");
+    }
+  } finally {
+    if (state.picker) {
+      state.picker.running = false;
+      paintSeriesRunning();
+    }
+  }
 }
 
 function openSeriesPicker(series, sourceUrl) {
@@ -2431,15 +2952,12 @@ function openSeriesPicker(series, sourceUrl) {
       h("label", { class: "ep-label", for: `ep-${index}` },
         h("span", { class: "ep-title", text: ep.title || ep.url }),
         meta),
-      h("div", { class: "ep-actions" },
-        h("button", { type: "button", class: "text-btn", "data-act": "series-open", "data-url": ep.url, text: "提取" }),
-        h("button", { type: "button", class: "text-btn", "data-act": "series-save", "data-url": ep.url, text: "下载" })),
     );
     list.append(row);
   });
   const total = episodes.reduce((sum, ep) => sum + (Number(ep.duration) || 0), 0);
   const countText = episodes.length > 1 ? `${episodes.length} 集` : "1 个视频";
-  const hint = `${countText}${total ? ` · ${fmt(total)}` : ""}。勾选要处理的内容，再点右下角「开始」；也可以直接点该行的「提取」或「下载」。`;
+  const hint = `${countText}${total ? ` · ${fmt(total)}` : ""}。勾选要处理的内容，再点右下角「提取」或「下载」。`;
   const dialog = h("div", { class: "dialog series-dialog" },
     h("div", { class: "series-head" },
       h("div", { class: "dialog-head" },
@@ -2457,7 +2975,8 @@ function openSeriesPicker(series, sourceUrl) {
         h("p", { id: "series-status", class: "hint" })),
       h("div", { class: "series-actions" },
         h("button", { type: "button", id: "series-stop", class: "ghost", "data-act": "series-stop", hidden: "hidden", text: "停止" }),
-        h("button", { type: "button", id: "series-start", class: "primary", "data-act": "series-start", text: "开始" }))));
+        h("button", { type: "button", id: "series-extract", class: "primary", "data-act": "series-extract", text: "提取" }),
+        h("button", { type: "button", id: "series-download", class: "ghost", "data-act": "series-download", text: "下载" }))));
   openModal(dialog);
   updateSeriesCount();
   list.querySelector(".series-row.on")?.scrollIntoView({ block: "center" });
@@ -2517,9 +3036,8 @@ async function runSeriesJob(mode) {
     return;
   }
   if (urls.length === 1 && mode === "download") {
-    toast("正在准备这一集，好了会直接保存", 20000);
-    startFileDownload("video", urls[0]);
-    return;
+    const index = (state.picker.series.episodes || []).findIndex((ep) => ep.url === urls[0]);
+    return downloadEpisode(urls[0], index >= 0 ? index : undefined);
   }
   state.picker.running = true;
   paintSeriesRunning();
@@ -2551,13 +3069,15 @@ async function runSeriesJob(mode) {
         kind: "video",
         refresh: !!state.ignoreCache,
         filename: state.picker.series.title || "选集",
+        titles: titlesFor(urls),
       }, (event, data) => {
+        const row = seriesRowIndex(data, urls);
         if (event === "progress") {
           setSeriesProgress(data.pct, data.message || data.detail || "");
-          if (Number.isInteger(data.index)) setEpStatus(data.index, data.detail || "下载中", "run");
+          if (row >= 0) setEpStatus(row, data.detail || "下载中", "run");
         } else if (event === "item") {
           setEpStatus(
-            data.index,
+            row,
             data.status === "done" ? "已下载" : (data.message || "失败"),
             data.status === "done" ? "ok" : "err",
           );
@@ -2571,12 +3091,13 @@ async function runSeriesJob(mode) {
       }
     } else {
       await sse("/api/v1/videos/transcripts", { urls, refresh: !!state.ignoreCache }, (event, data) => {
+        const row = seriesRowIndex(data, urls);
         if (event === "progress") {
           setSeriesProgress(data.pct, data.message || "");
-          if (Number.isInteger(data.index)) setEpStatus(data.index, data.detail || "提取中", "run");
+          if (row >= 0) setEpStatus(row, data.detail || "提取中", "run");
         } else if (event === "item") {
           if (data.status === "done") {
-            setEpStatus(data.index, data.count ? `已提取 · ${data.count} 句` : "已提取", "ok");
+            setEpStatus(row, data.count ? `已提取 · ${data.count} 句` : "已提取", "ok");
             remember({
               url: data.url,
               title: data.title,
@@ -2585,7 +3106,7 @@ async function runSeriesJob(mode) {
               duration: data.duration,
             });
           } else {
-            setEpStatus(data.index, data.message || "失败", "err");
+            setEpStatus(row, data.message || "失败", "err");
           }
         }
       }, signal);
@@ -2618,8 +3139,7 @@ const actions = {
     applyPanes();
   },
   home() {
-    abortAll();
-    state.token += 1;
+    captureVisible();
     state.view = "home";
     state.collection = null;
     setUrlParam("");
@@ -2679,29 +3199,15 @@ const actions = {
     document.querySelectorAll(".ep-check").forEach((box) => { box.checked = false; });
     updateSeriesCount();
   },
-  "series-start"() {
+  "series-extract"() {
     if (!state.picker || state.picker.running) return;
     return runSeriesJob("extract");
   },
-  "series-download"() { return runSeriesJob("download"); },
+  "series-download"() {
+    if (!state.picker || state.picker.running) return;
+    return runSeriesJob("download");
+  },
   "series-stop"() { jobs.batch?.abort(); },
-  "series-open"(node) {
-    if (state.picker?.running) return;
-    const url = node.dataset.url;
-    if (!url) return;
-    closeModal();
-    openUrl(url, { refresh: state.ignoreCache });
-  },
-  "series-save"(node) {
-    const url = node.dataset.url;
-    if (!url) return;
-    if (state.picker?.running) {
-      toast("正在批量处理，请先停止或等它完成");
-      return;
-    }
-    toast("正在准备这一集，好了会直接保存", 20000);
-    startFileDownload("video", url);
-  },
   article() { runArticle(); },
   "edit-summary"() {
     if (!displaySummary() && !state.summary) {

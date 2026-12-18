@@ -291,18 +291,40 @@ pub(crate) fn safe_name(title: &str, ext: &str) -> String {
     let name: String = title
         .chars()
         .map(|c| {
-            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
                 '_'
             } else {
                 c
             }
         })
         .collect();
-    let name = name.trim();
-    if name.is_empty() {
+    let name = name.trim().trim_matches('.');
+    if name.is_empty() || name == ".." {
         return format!("video{ext}");
     }
     format!("{}{ext}", name.chars().take(80).collect::<String>())
+}
+
+/// 下载时展示的文件名。已带音视频或压缩包后缀时先去掉，再按这次的类型补上。
+pub(crate) fn titled_filename(title: &str, ext: &str) -> String {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let stem = [".mp4", ".m4a", ".zip"]
+        .into_iter()
+        .find(|suffix| lower.ends_with(suffix))
+        .map(|suffix| trimmed[..trimmed.len() - suffix.len()].trim())
+        .unwrap_or(trimmed);
+    safe_name(stem, ext)
+}
+
+/// 页面上的标题优先；没有时用解析到的标题。
+pub(crate) fn choose_filename(hint: &str, fallback: &str, ext: &str) -> String {
+    let hint = hint.trim();
+    if hint.is_empty() {
+        titled_filename(fallback, ext)
+    } else {
+        titled_filename(hint, ext)
+    }
 }
 
 fn report(progress: Option<&UnboundedSender<(String, i64, String)>>, pct: i64, message: &str) {
@@ -318,12 +340,13 @@ pub async fn prepare(
     kind: &str,
     refresh: bool,
     progress: Option<&UnboundedSender<(String, i64, String)>>,
+    title_hint: &str,
 ) -> AppResult<Value> {
     let http = &state.http;
     let settings = &state.settings;
     let url = crate::integrations::bibigpt::expand_url(http, url).await;
     if crate::urlnorm::platform_of(&url) == "douyin" {
-        return prepare_douyin(state, &url, kind, refresh, progress).await;
+        return prepare_douyin(state, &url, kind, refresh, progress, title_hint).await;
     }
     let kind = if kind == "audio" { "audio" } else { "video" };
     let info = streams(settings, http, &url).await?;
@@ -344,7 +367,7 @@ pub async fn prepare(
     if let Some(parent) = std::path::Path::new(&out_path).parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let filename = safe_name(info["title"].as_str().unwrap_or(""), ext);
+    let filename = choose_filename(title_hint, info["title"].as_str().unwrap_or(""), ext);
     let public_url = format!("/static/downloads/{bvid}/{leaf}");
 
     if let Ok(meta) = tokio::fs::metadata(&out_path).await {
@@ -446,12 +469,64 @@ async fn publish_file(src: &str, dest: &str) -> AppResult<()> {
     Ok(())
 }
 
+async fn content_title(state: &AppState, url: &str) -> String {
+    crate::repositories::content::get(&state.db, url)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|cached| {
+            cached
+                .content
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
+fn douyin_names(hint: &str, metadata: &str, stored: &str, id: &str, ext: &str) -> (String, String) {
+    let fallback = if !metadata.trim().is_empty() {
+        metadata.trim()
+    } else if !stored.trim().is_empty() {
+        stored.trim()
+    } else {
+        id
+    };
+    let filename = choose_filename(hint, fallback, ext);
+    let display = if hint.trim().is_empty() {
+        fallback
+    } else {
+        hint.trim()
+    };
+    (filename, display.to_string())
+}
+
+fn douyin_payload(
+    id: &str,
+    public_name: &str,
+    path: &str,
+    filename: &str,
+    size: i64,
+    title: &str,
+) -> Value {
+    json!({
+        "url": format!("/static/downloads/{id}/{public_name}"),
+        "filename": filename,
+        "path": path,
+        "size": size,
+        "title": title,
+    })
+}
+
 async fn prepare_douyin(
     state: &AppState,
     url: &str,
     kind: &str,
     refresh: bool,
     progress: Option<&UnboundedSender<(String, i64, String)>>,
+    title_hint: &str,
 ) -> AppResult<Value> {
     let http = &state.http;
     let settings = &state.settings;
@@ -464,6 +539,8 @@ async fn prepare_douyin(
         ));
     }
     let id = target.id;
+    let ext = if kind == "audio" { ".m4a" } else { ".mp4" };
+    let stored_title = content_title(state, url).await;
     let outdir = format!("{ROOT}/{id}");
     tokio::fs::create_dir_all(&outdir).await?;
     let video_path = format!("{outdir}/video.mp4");
@@ -498,12 +575,15 @@ async fn prepare_douyin(
                 .await
                 .map(|m| m.len() as i64)
                 .unwrap_or_default();
-            return Ok(json!({
-                "url": format!("/static/downloads/{id}/{public_name}"),
-                "filename": public_name,
-                "size": size,
-                "title": id,
-            }));
+            let (filename, display) = douyin_names(title_hint, "", &stored_title, &id, ext);
+            return Ok(douyin_payload(
+                &id,
+                public_name,
+                &out_path,
+                &filename,
+                size,
+                &display,
+            ));
         }
     }
 
@@ -520,13 +600,6 @@ async fn prepare_douyin(
             std::path::Path::new(&video_path),
         )
         .await?;
-        let fallback = format!("抖音_{id}");
-        let title = if saved.title.is_empty() {
-            fallback.as_str()
-        } else {
-            saved.title.as_str()
-        };
-        let filename = safe_name(title, if kind == "audio" { ".m4a" } else { ".mp4" });
         if kind == "audio" {
             report(progress, 90, "正在提取音频…");
             extract_audio(&video_path, &audio_path).await?;
@@ -535,12 +608,15 @@ async fn prepare_douyin(
             .await
             .map(|m| m.len() as i64)
             .unwrap_or_default();
-        return Ok(json!({
-            "url": format!("/static/downloads/{id}/{public_name}"),
-            "filename": filename,
-            "size": size,
-            "title": if saved.title.is_empty() { id } else { saved.title },
-        }));
+        let (filename, display) = douyin_names(title_hint, &saved.title, &stored_title, &id, ext);
+        return Ok(douyin_payload(
+            &id,
+            public_name,
+            &out_path,
+            &filename,
+            size,
+            &display,
+        ));
     }
 
     report(progress, 90, "正在提取音频…");
@@ -549,12 +625,15 @@ async fn prepare_douyin(
         .await
         .map(|m| m.len() as i64)
         .unwrap_or_default();
-    Ok(json!({
-        "url": format!("/static/downloads/{id}/audio.m4a"),
-        "filename": format!("{id}.m4a"),
-        "size": size,
-        "title": id,
-    }))
+    let (filename, display) = douyin_names(title_hint, "", &stored_title, &id, ".m4a");
+    Ok(douyin_payload(
+        &id,
+        "audio.m4a",
+        &audio_path,
+        &filename,
+        size,
+        &display,
+    ))
 }
 
 const MIN_BYTES: u64 = 30_000;
@@ -627,5 +706,24 @@ mod tests {
             super::episode_filename(2, "docker为什么出现"),
             "02_docker为什么出现"
         );
+    }
+
+    #[test]
+    fn download_filename_follows_the_visible_title() {
+        assert_eq!(
+            super::choose_filename("画面里的标题", "video", ".mp4"),
+            "画面里的标题.mp4"
+        );
+        assert_eq!(
+            super::choose_filename("", "02_分集名", ".m4a"),
+            "02_分集名.m4a"
+        );
+        assert_eq!(
+            super::choose_filename("标题.mp4", "别的名字", ".m4a"),
+            "标题.m4a"
+        );
+        let named = super::choose_filename("a/../../b", "备用", ".mp4");
+        assert!(!named.contains('/'));
+        assert!(named.ends_with(".mp4"));
     }
 }

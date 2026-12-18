@@ -29,7 +29,7 @@ style-src 'self' 'unsafe-inline'; \
 img-src 'self' data: blob: https: http:; \
 media-src 'self' blob: https: http:; \
 connect-src 'self'; \
-frame-src https://player.bilibili.com https://www.douyin.com; \
+frame-src 'self' https://player.bilibili.com https://www.douyin.com; \
 font-src 'self' data:; \
 object-src 'none'; \
 base-uri 'self'; \
@@ -82,7 +82,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/videos/chat", post(ai::chat))
         .route("/api/v1/videos/download", post(media::download))
         .route("/api/v1/videos/file", post(media::download_file))
+        .route("/api/v1/videos/attachment", get(media::attachment))
         .route("/api/v1/videos/play/:id", get(media::play))
+        .route("/api/v1/videos/bili-play/:bvid", get(media::play_bilibili))
         .route("/api/v1/videos/screenshots", post(media::capture))
         .route("/api/v1/space", delete(collections::drop_space))
         .route(
